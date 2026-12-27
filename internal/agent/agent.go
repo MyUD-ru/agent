@@ -154,7 +154,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			// Spread reconnects even when the hub sends the same Retry-After to every agent.
 			wait = max(wait, retryAfter+jitter(min(retryAfter/10, 30*time.Second)))
 		}
-		a.logger.Warn("agent connection ended; retrying",
+		a.logger.Warn("Связь с MyUD прервана, переподключаемся",
 			"error", err,
 			"retry_in", wait.Round(time.Millisecond),
 		)
@@ -246,7 +246,7 @@ func (a *Agent) runOnce(parentCtx context.Context) (readyFor, retryAfter time.Du
 		defer wg.Done()
 		err := a.readControl(ctx, control, registry, func() {
 			readyAt = time.Now()
-			a.logger.Info("connected to hub")
+			a.logger.Info("Подключение к MyUD установлено")
 			a.reportConnection(true)
 		})
 		cancel(fmt.Errorf("control stream: %w", err))
@@ -299,23 +299,23 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal(line, &envelope); err != nil {
-			a.logger.Warn("invalid control message", "error", err)
+			a.logger.Warn("Некорректное управляющее сообщение", "error", err)
 			continue
 		}
 		if envelope.Type != protocol.TypeConfig {
-			a.logger.Debug("ignoring unknown control message type")
+			a.logger.Debug("Неизвестный тип управляющего сообщения — пропускаем")
 			continue
 		}
 		var cfg protocol.Config
 		if err := json.Unmarshal(line, &cfg); err != nil {
-			a.logger.Warn("invalid config message", "error", err)
+			a.logger.Warn("Некорректное сообщение с настройками", "error", err)
 			continue
 		}
 		if err := registry.Update(cfg.Targets); err != nil {
-			a.logger.Warn("invalid target configuration", "revision", cfg.Revision, "error", err)
+			a.logger.Warn("Некорректный список сервисов", "revision", cfg.Revision, "error", err)
 			continue
 		}
-		a.logger.Info("target configuration updated", "revision", cfg.Revision, "targets", registry.Len())
+		a.logger.Info("Список сервисов обновлён", "revision", cfg.Revision, "targets", registry.Len())
 		if err := writeControl(stream, protocol.ConfigAck{
 			Type:     protocol.TypeConfigAck,
 			Revision: cfg.Revision,

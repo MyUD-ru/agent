@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -44,76 +46,80 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	case "version", "--version":
 		if len(args) > 1 {
-			fmt.Fprintln(stderr, "myud: version takes no arguments")
+			errOut := newPrinter(stderr)
+			errOut.failureBlock("Команда version не принимает параметров", nil, false,
+				"Запустите её так:",
+				"  "+errOut.command("myud version"),
+			)
 			return exitUsage
 		}
-		fmt.Fprintf(stdout, "myud %s\n", buildinfo.Version)
+		out := newPrinter(stdout)
+		fmt.Fprintf(stdout, "%s %s\n", out.bold("MyUD Agent"), out.dim("· версия "+buildinfo.Version))
 		return exitOK
 	case "login":
 		return runLogin(args[1:], stdout, stderr)
 	case "run":
-		return runAgent(args[1:], stderr)
+		return runAgent(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "myud: unknown command %q\n\n", args[0])
+		errOut := newPrinter(stderr)
+		errOut.failureBlock(fmt.Sprintf("Неизвестная команда «%s»", args[0]), nil, false,
+			"Список команд:",
+			"  "+errOut.command("myud help"),
+		)
 		usage(stderr)
 		return exitUsage
 	}
 }
 
-func usage(w io.Writer) {
-	fmt.Fprint(w, `myud — MyUD Agent
-
-Usage:
-  myud login [--server URL] [--name NAME] [--config PATH]
-  myud run [--config PATH]
-  myud status [--config PATH]
-  myud version
-
-Environment:
-  MYUD_CONFIG  path to pairing state (default: platform-specific)
-  MYUD_SERVER  default pairing server URL
-
-The agent connects outbound only. It never opens a listening port and does
-not persist the target list; targets are received from the hub over the
-authenticated control stream after login.
-`)
-}
-
 func runLogin(args []string, stdout, stderr io.Writer) int {
-	configPath, err := state.DefaultPath()
-	if err != nil {
-		fmt.Fprintf(stderr, "myud: %v\n", err)
-		return exitConfig
-	}
+	out := newPrinter(stdout)
+	errOut := newPrinter(stderr)
 	serverURL := defaultServer
 	if envServer := strings.TrimSpace(os.Getenv("MYUD_SERVER")); envServer != "" {
 		serverURL = envServer
 	}
 	name := defaultName()
-
+	var (
+		configPath string
+		verbose    bool
+	)
 	fs := flag.NewFlagSet("myud login", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.StringVar(&serverURL, "server", serverURL, "pairing server URL")
-	fs.StringVar(&name, "name", name, "agent name shown in MyUD")
-	fs.StringVar(&configPath, "config", configPath, "path to pairing state")
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	fs.StringVar(&serverURL, "server", serverURL, "адрес сервера MyUD")
+	fs.StringVar(&name, "name", name, "название машины в разделе «Агенты»")
+	fs.StringVar(&configPath, "config", "", "файл с данными привязки")
+	fs.BoolVar(&verbose, "verbose", false, "показать технические подробности")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			loginUsage(stdout)
 			return exitOK
 		}
-		return exitUsage
+		return commandUsageFailure(errOut, "Не удалось разобрать параметры команды", "login")
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "myud: login takes no positional arguments")
-		return exitUsage
+		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "login")
+	}
+	if configPath == "" {
+		var err error
+		configPath, err = state.DefaultPath()
+		if err != nil {
+			errOut.failureBlock("Не удалось определить место для данных агента", err, verbose,
+				"Укажите файл параметром --config.",
+			)
+			return exitConfig
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
 	defer stop()
 	client, err := pairing.New(serverURL, nil, "myud/"+buildinfo.Version)
 	if err != nil {
-		fmt.Fprintf(stderr, "myud: login: %v\n", err)
+		errOut.failureBlock("Адрес сервера указан неверно", err, verbose,
+			"Проверьте параметр --server.",
+		)
 		return exitError
 	}
 	result, err := client.Link(ctx, pairing.Options{
@@ -122,29 +128,11 @@ func runLogin(args []string, stdout, stderr io.Writer) int {
 		Arch:     runtime.GOARCH,
 		Version:  buildinfo.Version,
 		OnPrompt: func(prompt pairing.Prompt) {
-			fmt.Fprintln(stdout, "Open this page, sign in with Yandex ID and enter the code:")
-			fmt.Fprintf(stdout, "  %s\n", prompt.VerificationURI)
-			if prompt.VerificationURIComplete != "" {
-				fmt.Fprintf(stdout, "Direct link: %s\n", prompt.VerificationURIComplete)
-			}
-			fmt.Fprintf(stdout, "Code: %s\n", prompt.UserCode)
-			fmt.Fprintln(stdout, "Waiting for confirmation...")
+			loginPrompt(out, prompt)
 		},
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			fmt.Fprintln(stderr, "myud: login canceled")
-			return exitCanceled
-		}
-		switch {
-		case errors.Is(err, pairing.ErrDenied):
-			fmt.Fprintln(stderr, "myud: pairing was denied")
-		case errors.Is(err, pairing.ErrExpired):
-			fmt.Fprintln(stderr, "myud: pairing code expired; run login again")
-		default:
-			fmt.Fprintf(stderr, "myud: login: %v\n", err)
-		}
-		return exitError
+		return loginFailure(errOut, err, verbose)
 	}
 
 	st := &state.State{
@@ -156,48 +144,139 @@ func runLogin(args []string, stdout, stderr io.Writer) int {
 		PairedAt: time.Now().UTC(),
 	}
 	if err := state.Save(configPath, st); err != nil {
-		fmt.Fprintf(stderr, "myud: save state: %v\n", err)
+		errOut.failureBlock("Не удалось сохранить привязку", err, verbose,
+			"Запустите команду с правами администратора и попробуйте снова:",
+			"  "+errOut.command("sudo myud login"),
+		)
 		return exitError
 	}
-	if result.AgentID != "" {
-		fmt.Fprintf(stdout, "Linked agent %s.\n", result.AgentID)
-	} else {
-		fmt.Fprintln(stdout, "Linked.")
+	out.successBlock("Машина привязана к MyUD",
+		"Название машины: "+out.bold(name),
+		"",
+		"Обычно агент запускается автоматически как служба.",
+		"Запустить вручную: "+out.command("sudo myud run"),
+	)
+	if verbose {
+		details := []string{
+			"Файл с данными: " + configPath,
+			"Сервер MyUD: " + st.Server,
+		}
+		if st.AgentID != "" {
+			details = append(details, "Идентификатор агента: "+st.AgentID)
+		}
+		if st.WSURL != "" {
+			details = append(details, "Адрес подключения: "+st.WSURL)
+		}
+		out.details(details...)
 	}
-	fmt.Fprintf(stdout, "State saved to %s.\nStart the agent with: myud run\n", configPath)
 	return exitOK
 }
 
-func runAgent(args []string, stderr io.Writer) int {
-	configPath, err := state.DefaultPath()
-	if err != nil {
-		fmt.Fprintf(stderr, "myud: %v\n", err)
-		return exitConfig
+func loginPrompt(p printer, prompt pairing.Prompt) {
+	p.title("Привязка машины к MyUD")
+	fmt.Fprintln(p.w)
+	hasComplete := prompt.VerificationURIComplete != ""
+	target := prompt.VerificationURI
+	if hasComplete {
+		target = prompt.VerificationURIComplete
 	}
+	fmt.Fprintln(p.w, "  Откройте эту ссылку в браузере:")
+	fmt.Fprintf(p.w, "    %s\n\n", p.link(target))
+	if hasComplete {
+		fmt.Fprintln(p.w, "  Войдите через Яндекс ID и подтвердите машину.")
+		fmt.Fprintln(p.w, "  Если страница попросит код, введите:")
+	} else {
+		fmt.Fprintln(p.w, "  Войдите через Яндекс ID и введите код:")
+	}
+	fmt.Fprintf(p.w, "    %s\n", p.accent(prompt.UserCode))
+	if prompt.ExpiresIn > 0 {
+		fmt.Fprintf(p.w, "\n  Код действует %s.\n", formatValidForRu(prompt.ExpiresIn))
+	}
+	fmt.Fprintf(p.w, "\n  %s\n", p.dim("Ждём подтверждения в браузере…"))
+}
+
+func loginFailure(p printer, err error, verbose bool) int {
+	switch {
+	case errors.Is(err, context.Canceled):
+		p.warningBlock("Привязка отменена",
+			"Машина не привязана. Чтобы привязать её, запустите команду снова:",
+			"  "+p.command("sudo myud login"),
+		)
+		return exitCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		p.failureBlock("Сервер MyUD не ответил вовремя", err, verbose,
+			"Проверьте подключение к интернету и повторите попытку.",
+		)
+		return exitError
+	case errors.Is(err, pairing.ErrDenied):
+		p.failureBlock("Привязка отклонена", err, verbose,
+			"Машина не привязана. Чтобы попробовать снова:",
+			"  "+p.command("sudo myud login"),
+		)
+		return exitError
+	case errors.Is(err, pairing.ErrExpired):
+		p.failureBlock("Срок действия кода истёк", err, verbose,
+			"Запустите привязку заново:",
+			"  "+p.command("sudo myud login"),
+		)
+		return exitError
+	case isNetworkError(err):
+		p.failureBlock("Нет связи с сервером MyUD", err, verbose,
+			"Проверьте подключение к интернету и повторите попытку.",
+		)
+		return exitError
+	default:
+		p.failureBlock("Не удалось привязать машину", err, verbose,
+			"Повторите попытку позже.",
+			"Если ошибка повторится, запустите команду с параметром --verbose",
+			"и покажите вывод специалисту.",
+		)
+		return exitError
+	}
+}
+
+func runAgent(args []string, stdout, stderr io.Writer) int {
+	errOut := newPrinter(stderr)
+	var (
+		configPath string
+		verbose    bool
+	)
 	fs := flag.NewFlagSet("myud run", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.StringVar(&configPath, "config", configPath, "path to pairing state")
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	fs.StringVar(&configPath, "config", "", "файл с данными привязки")
+	fs.BoolVar(&verbose, "verbose", false, "показать технические подробности")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			runUsage(stdout)
 			return exitOK
 		}
-		return exitUsage
+		return commandUsageFailure(errOut, "Не удалось разобрать параметры команды", "run")
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "myud: run takes no positional arguments")
-		return exitUsage
+		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "run")
+	}
+	if configPath == "" {
+		var err error
+		configPath, err = state.DefaultPath()
+		if err != nil {
+			errOut.failureBlock("Не удалось определить место для данных агента", err, verbose,
+				"Укажите файл параметром --config.",
+			)
+			return exitConfig
+		}
 	}
 
 	st, err := state.Load(configPath)
 	if err != nil {
-		if errors.Is(err, state.ErrNotLinked) {
-			fmt.Fprintf(stderr, "myud: not linked (%s); run: myud login\n", configPath)
-			return exitConfig
-		}
-		fmt.Fprintf(stderr, "myud: load state: %v\n", err)
+		reportStateLoadFailure(errOut, err, "run", verbose)
 		return exitConfig
 	}
-	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 	runner, err := agent.New(agent.Config{
 		WSURL:              st.WSURL,
 		Token:              st.Token,
@@ -206,13 +285,16 @@ func runAgent(args []string, stderr io.Writer) int {
 		OnConnectionChange: notifySystemd,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "myud: invalid pairing state: %v\n", err)
+		errOut.failureBlock("Данные привязки не подходят", err, verbose,
+			"Привяжите машину заново:",
+			"  "+errOut.command("sudo myud login"),
+		)
 		return exitConfig
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
 	defer stop()
-	logger.Info("starting MyUD Agent", "version", buildinfo.Version)
+	logger.Info("Запуск MyUD Agent", "version", buildinfo.Version)
 	if err := runner.Run(ctx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			if ctx.Err() != nil {
@@ -220,57 +302,122 @@ func runAgent(args []string, stderr io.Writer) int {
 			}
 		}
 		if errors.Is(err, agent.ErrUnauthorized) {
-			fmt.Fprintln(stderr, "myud: agent credentials were rejected; link it again with: myud login")
+			errOut.failureBlock("Сервер отклонил данные привязки", err, verbose,
+				"Привяжите машину заново:",
+				"  "+errOut.command("sudo myud login"),
+			)
 			return exitConfig
 		}
-		fmt.Fprintf(stderr, "myud: agent: %v\n", err)
+		errOut.failureBlock("Агент не смог продолжить работу", err, verbose,
+			"Проверьте состояние службы:",
+			"  "+errOut.command("sudo systemctl status myud.service --no-pager"),
+		)
 		return exitError
 	}
 	return exitOK
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
-	configPath, err := state.DefaultPath()
-	if err != nil {
-		fmt.Fprintf(stderr, "myud: %v\n", err)
-		return exitConfig
-	}
+	out := newPrinter(stdout)
+	errOut := newPrinter(stderr)
+	var (
+		configPath string
+		verbose    bool
+	)
 	fs := flag.NewFlagSet("myud status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.StringVar(&configPath, "config", configPath, "path to pairing state")
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	fs.StringVar(&configPath, "config", "", "файл с данными привязки")
+	fs.BoolVar(&verbose, "verbose", false, "показать технические подробности")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			statusUsage(stdout)
 			return exitOK
 		}
-		return exitUsage
+		return commandUsageFailure(errOut, "Не удалось разобрать параметры команды", "status")
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "myud: status takes no positional arguments")
-		return exitUsage
+		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "status")
 	}
+	if configPath == "" {
+		var err error
+		configPath, err = state.DefaultPath()
+		if err != nil {
+			errOut.failureBlock("Не удалось определить место для данных агента", err, verbose,
+				"Укажите файл параметром --config.",
+			)
+			return exitConfig
+		}
+	}
+
 	st, err := state.Load(configPath)
 	if err != nil {
-		if errors.Is(err, state.ErrNotLinked) {
-			fmt.Fprintf(stderr, "myud: not linked; run: myud login\n")
-			return exitError
-		}
-		fmt.Fprintf(stderr, "myud: %v\n", err)
+		reportStateLoadFailure(errOut, err, "status", verbose)
 		return exitError
 	}
-	fmt.Fprintf(stdout, "Config: %s\n", configPath)
-	fmt.Fprintf(stdout, "Server: %s\n", st.Server)
-	if st.AgentID != "" {
-		fmt.Fprintf(stdout, "Agent:  %s\n", st.AgentID)
-	}
+	out.title("MyUD Agent · Состояние")
+	body := make([]string, 0, 4)
 	if st.Name != "" {
-		fmt.Fprintf(stdout, "Name:   %s\n", st.Name)
+		body = append(body, "Название машины: "+out.bold(st.Name))
 	}
 	if !st.PairedAt.IsZero() {
-		fmt.Fprintf(stdout, "Linked: %s\n", st.PairedAt.Format(time.RFC3339))
+		body = append(body, "Дата привязки: "+formatDateRu(st.PairedAt))
 	}
-	fmt.Fprintf(stdout, "WS:     %s\n", st.WSURL)
-	fmt.Fprintln(stdout, "Live connection state is reported in the service log.")
+	if len(body) > 0 {
+		body = append(body, "")
+	}
+	body = append(body,
+		"Проверить, на связи ли машина, можно в разделе «Агенты»",
+		"личного кабинета MyUD.",
+	)
+	out.successBlock("Машина привязана к MyUD", body...)
+	if verbose {
+		details := []string{"Файл с данными: " + configPath}
+		if st.Server != "" {
+			details = append(details, "Сервер MyUD: "+st.Server)
+		}
+		if st.AgentID != "" {
+			details = append(details, "Идентификатор агента: "+st.AgentID)
+		}
+		if st.WSURL != "" {
+			details = append(details, "Адрес подключения: "+st.WSURL)
+		}
+		out.details(details...)
+	}
 	return exitOK
+}
+
+func reportStateLoadFailure(p printer, err error, command string, verbose bool) {
+	switch {
+	case errors.Is(err, state.ErrNotLinked):
+		p.failureBlock("Машина ещё не привязана к MyUD", err, verbose,
+			"Привяжите её командой:",
+			"  "+p.command("sudo myud login"),
+		)
+	case errors.Is(err, fs.ErrPermission):
+		p.failureBlock("Нет доступа к данным агента", err, verbose,
+			"Данные привязки защищены. Запустите команду с правами администратора:",
+			"  "+p.command("sudo myud "+command),
+		)
+	default:
+		p.failureBlock("Не удалось прочитать данные агента", err, verbose,
+			"Повторите попытку. Если не поможет, привяжите машину заново:",
+			"  "+p.command("sudo myud login"),
+		)
+	}
+}
+
+func commandUsageFailure(p printer, title, command string) int {
+	p.failureBlock(title, nil, false,
+		"Запустите справку по команде:",
+		"  "+p.command("myud "+command+" --help"),
+	)
+	return exitUsage
+}
+
+func isNetworkError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func defaultName() string {

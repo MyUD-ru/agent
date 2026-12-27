@@ -52,18 +52,18 @@ func (h *Handler) Serve(ctx context.Context, stream net.Conn) {
 	defer stream.Close()
 	targetID, reader, err := h.readOpen(ctx, stream)
 	if err != nil {
-		h.logger.Debug("invalid data stream", "error", err)
+		h.logger.Debug("Некорректный поток данных", "error", err)
 		return
 	}
 	target, ok := h.registry.Lookup(targetID)
 	if !ok {
-		h.logger.Debug("unknown target")
+		h.logger.Debug("Неизвестный сервис")
 		return
 	}
 	dialer := net.Dialer{Timeout: h.dialTimeout, KeepAlive: 30 * time.Second}
 	targetConn, err := dialer.DialContext(ctx, "tcp", target.Address)
 	if err != nil {
-		h.logger.Debug("dial target failed", "target_id", target.ID, "error", err)
+		h.logger.Debug("Не удалось подключиться к сервису", "target_id", target.ID, "error", err)
 		return
 	}
 	proxy(ctx, stream, targetConn, reader, streamIdleTimeout, halfCloseTimeout)
