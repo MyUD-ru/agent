@@ -62,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runAgent(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(args[1:], stdout, stderr)
 	default:
 		errOut := newPrinter(stderr)
 		errOut.failureBlock(fmt.Sprintf("Неизвестная команда «%s»", args[0]), nil, false,

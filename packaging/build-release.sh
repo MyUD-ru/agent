@@ -14,11 +14,13 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 
 cp packaging/myud.service "$stage/myud.service"
+cp packaging/myud-update.service "$stage/myud-update.service"
+cp packaging/myud-update.timer "$stage/myud-update.timer"
 for architecture in amd64 arm64; do
     bundle="myud-linux-${architecture}.tar.gz"
     CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" GOAMD64=v1 GOARM64=v8.0 \
         go build -trimpath -ldflags "-s -w -X github.com/MyUD-ru/agent/internal/buildinfo.Version=$version" \
         -o "$stage/myud" ./cmd/myud
-    tar -C "$stage" -czf "$output/$bundle" myud myud.service
+    tar -C "$stage" -czf "$output/$bundle" myud myud.service myud-update.service myud-update.timer
     (cd "$output" && sha256sum -- "$bundle" > "$bundle.sha256")
 done

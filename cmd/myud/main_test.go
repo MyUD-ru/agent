@@ -31,7 +31,7 @@ func TestHelpIsRussianAndPlainWhenPiped(t *testing.T) {
 		t.Fatalf("help exit code = %d, want %d; stderr: %s", code, exitOK, stderr.String())
 	}
 	got := stdout.String()
-	for _, want := range []string{"Команды", "Привязать машину", "MYUD_CONFIG", "MYUD_SERVER"} {
+	for _, want := range []string{"Команды", "Привязать машину", "update", "MYUD_CONFIG", "MYUD_SERVER"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("help output does not contain %q:\n%s", want, got)
 		}
@@ -46,7 +46,7 @@ func TestHelpIsRussianAndPlainWhenPiped(t *testing.T) {
 
 func TestSubcommandHelp(t *testing.T) {
 	t.Parallel()
-	for _, command := range []string{"login", "run", "status"} {
+	for _, command := range []string{"login", "run", "status", "update"} {
 		t.Run(command, func(t *testing.T) {
 			t.Parallel()
 			var stdout, stderr bytes.Buffer

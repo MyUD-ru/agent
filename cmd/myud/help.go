@@ -16,12 +16,14 @@ func usage(w io.Writer) {
 	p.item("login", "Привязать машину к аккаунту MyUD", 10)
 	p.item("run", "Запустить агента (обычно им управляет служба)", 10)
 	p.item("status", "Показать, привязана ли машина", 10)
+	p.item("update", "Проверить и установить обновление", 10)
 	p.item("version", "Показать версию", 10)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  "+p.bold("Справка по команде"))
 	fmt.Fprintf(w, "    %s\n", p.command("myud login --help"))
 	fmt.Fprintf(w, "    %s\n", p.command("myud run --help"))
 	fmt.Fprintf(w, "    %s\n", p.command("myud status --help"))
+	fmt.Fprintf(w, "    %s\n", p.command("myud update --help"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  "+p.bold("Для опытных пользователей (переменные окружения)"))
 	p.item("MYUD_CONFIG", "файл с данными привязки", 13)
@@ -75,4 +77,22 @@ func statusUsage(w io.Writer) {
 	fmt.Fprintln(w, "  Команда показывает, привязана ли машина к MyUD.")
 	fmt.Fprintln(w, "  Если агент установлен, нужны права администратора:")
 	fmt.Fprintf(w, "      %s\n", p.command("sudo myud status"))
+}
+
+func updateUsage(w io.Writer) {
+	p := newPrinter(w)
+	p.title("Обновление агента MyUD")
+	fmt.Fprintln(w)
+	p.flags("myud update [параметры]", []flagHelp{
+		{label: "--check", description: "только проверить, есть ли новая версия"},
+		{label: "--quiet", description: "не выводить сообщение, если обновлений нет"},
+		{label: "--verbose", description: "показать технические подробности"},
+		{label: "--help", description: "показать эту справку"},
+	})
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  Для установки обновления нужны права администратора:")
+	fmt.Fprintf(w, "      %s\n", p.command("sudo myud update"))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  После установки агент проверяет обновления раз в сутки через")
+	fmt.Fprintln(w, "  systemd-таймер и устанавливает новую версию автоматически.")
 }
