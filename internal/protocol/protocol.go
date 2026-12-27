@@ -11,9 +11,9 @@ const (
 	Version = 1
 
 	// PairStartPath and PairPollPath are the JSON endpoints used for device
-	// pairing. They are served by the MyUD hub under the configured base URL.
-	PairStartPath = "/api/agent/pair/start"
-	PairPollPath  = "/api/agent/pair/poll"
+	// pairing. They are served by MyUD under the configured base URL.
+	PairStartPath = "/agent/pair/start"
+	PairPollPath  = "/agent/pair/poll"
 
 	// Pair statuses returned by the poll endpoint.
 	StatusPending  = "pending"

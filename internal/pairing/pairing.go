@@ -30,6 +30,8 @@ var (
 const (
 	defaultPollInterval = 5 * time.Second
 	defaultExpiresIn    = 10 * time.Minute
+	maxPairingLifetime  = 24 * time.Hour
+	pairRequestTimeout  = 30 * time.Second
 	maxResponseBytes    = 64 << 10
 )
 
@@ -128,12 +130,14 @@ func (c *Client) Link(ctx context.Context, opts Options) (*Result, error) {
 	}
 	expiresIn := defaultExpiresIn
 	if started.ExpiresIn > 0 {
-		expiresIn = time.Duration(started.ExpiresIn) * time.Second
+		expiresIn = pairingDuration(started.ExpiresIn)
 	}
 	interval := defaultPollInterval
 	if started.Interval > 0 {
-		interval = time.Duration(started.Interval) * time.Second
+		interval = pairingDuration(started.Interval)
 	}
+	pollCtx, stopPolling := context.WithTimeout(ctx, expiresIn)
+	defer stopPolling()
 	if opts.OnPrompt != nil {
 		opts.OnPrompt(Prompt{
 			UserCode:                started.UserCode,
@@ -143,38 +147,23 @@ func (c *Client) Link(ctx context.Context, opts Options) (*Result, error) {
 		})
 	}
 
-	deadline := time.Now().Add(expiresIn)
 	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, ErrExpired
-		}
-		wait := interval
-		if wait > remaining {
-			wait = remaining
-		}
-		if err := c.sleep(ctx, wait); err != nil {
-			return nil, err
-		}
-		if !time.Now().Before(deadline) {
-			return nil, ErrExpired
+		if err := c.sleep(pollCtx, interval); err != nil {
+			return nil, pollError(ctx, pollCtx, err)
 		}
 
 		var polled protocol.PairPollResponse
-		if err := c.doJSON(ctx, protocol.PairPollPath, protocol.PairPollRequest{
+		err := c.doJSON(pollCtx, protocol.PairPollPath, protocol.PairPollRequest{
 			DeviceCode: started.DeviceCode,
-		}, &polled); err != nil {
-			return nil, err
+		}, &polled)
+		if err != nil || pollCtx.Err() != nil {
+			return nil, pollError(ctx, pollCtx, err)
 		}
 		switch polled.Status {
 		case protocol.StatusPending:
 			continue
 		case protocol.StatusSlowDown:
-			if polled.Interval > 0 {
-				interval = time.Duration(polled.Interval) * time.Second
-			} else {
-				interval += 5 * time.Second
-			}
+			interval = max(interval+5*time.Second, pairingDuration(polled.Interval))
 		case protocol.StatusApproved:
 			if polled.Token == "" || polled.WSURL == "" {
 				return nil, fmt.Errorf("approved pairing is missing token or ws_url")
@@ -197,7 +186,23 @@ func (c *Client) Link(ctx context.Context, opts Options) (*Result, error) {
 	}
 }
 
+func pairingDuration(seconds int) time.Duration {
+	return time.Duration(min(max(seconds, 0), int(maxPairingLifetime/time.Second))) * time.Second
+}
+
+func pollError(parent, polling context.Context, err error) error {
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if polling.Err() != nil {
+		return ErrExpired
+	}
+	return err
+}
+
 func (c *Client) doJSON(ctx context.Context, path string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, pairRequestTimeout)
+	defer cancel()
 	body, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("encode %s request: %w", path, err)
@@ -217,8 +222,14 @@ func (c *Client) doJSON(ctx context.Context, path string, in, out any) error {
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("request %s returned HTTP %d", path, resp.StatusCode)
 	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes))
-	if err := dec.Decode(out); err != nil {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read %s response: %w", path, err)
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("%s response exceeds %d bytes", path, maxResponseBytes)
+	}
+	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("decode %s response: %w", path, err)
 	}
 	return nil
@@ -226,7 +237,6 @@ func (c *Client) doJSON(ctx context.Context, path string, in, out any) error {
 
 func defaultHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{

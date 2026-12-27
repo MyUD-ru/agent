@@ -62,6 +62,7 @@ func TestRegistryRejectsInvalidUpdateAtomically(t *testing.T) {
 		{name: "non numeric port", targets: []protocol.Target{{ID: "bad", Address: "127.0.0.1:http"}}},
 		{name: "scheme in address", targets: []protocol.Target{{ID: "bad", Address: "http://127.0.0.1:80"}}},
 		{name: "empty address", targets: []protocol.Target{{ID: "bad", Address: ""}}},
+		{name: "NUL in host", targets: []protocol.Target{{ID: "bad", Address: "host\x00:80"}}},
 	}
 	for _, tt := range invalid {
 		tt := tt

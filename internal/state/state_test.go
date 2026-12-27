@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -62,6 +63,18 @@ func TestLoadMalformed(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("Load malformed state returned nil error")
+	}
+}
+
+func TestLoadRejectsOversizedState(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "agent.json")
+	data := append([]byte("{}"), bytes.Repeat([]byte(" "), maxStateBytes)...)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load accepted an oversized state file")
 	}
 }
 

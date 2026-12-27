@@ -34,8 +34,8 @@ func TestLinkApproves(t *testing.T) {
 		writeTestJSON(t, w, protocol.PairStartResponse{
 			DeviceCode:              "device-secret",
 			UserCode:                "ABCD-EFGH",
-			VerificationURI:         baseURL + "/cabinet/agents/link",
-			VerificationURIComplete: baseURL + "/cabinet/agents/link?code=ABCD-EFGH",
+			VerificationURI:         baseURL + "/agent/link",
+			VerificationURIComplete: baseURL + "/agent/link?code=ABCD-EFGH",
 			ExpiresIn:               600,
 			Interval:                1,
 		})
@@ -51,6 +51,10 @@ func TestLinkApproves(t *testing.T) {
 			t.Errorf("poll device code = %q", req.DeviceCode)
 		}
 		if polls.Add(1) == 1 {
+			writeTestJSON(t, w, protocol.PairPollResponse{Status: protocol.StatusSlowDown, Interval: 1})
+			return
+		}
+		if polls.Load() == 2 {
 			writeTestJSON(t, w, protocol.PairPollResponse{Status: protocol.StatusPending})
 			return
 		}
@@ -69,7 +73,11 @@ func TestLinkApproves(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	client.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	var waits []time.Duration
+	client.sleep = func(ctx context.Context, interval time.Duration) error {
+		waits = append(waits, interval)
+		return ctx.Err()
+	}
 
 	var prompt Prompt
 	result, err := client.Link(context.Background(), Options{
@@ -88,17 +96,20 @@ func TestLinkApproves(t *testing.T) {
 	if prompt.UserCode != "ABCD-EFGH" {
 		t.Fatalf("prompt user code = %q", prompt.UserCode)
 	}
-	if prompt.VerificationURI != baseURL+"/cabinet/agents/link" {
+	if prompt.VerificationURI != baseURL+"/agent/link" {
 		t.Fatalf("prompt verification URI = %q", prompt.VerificationURI)
 	}
-	if prompt.VerificationURIComplete != baseURL+"/cabinet/agents/link?code=ABCD-EFGH" {
+	if prompt.VerificationURIComplete != baseURL+"/agent/link?code=ABCD-EFGH" {
 		t.Fatalf("prompt complete URI = %q", prompt.VerificationURIComplete)
 	}
 	if prompt.ExpiresIn != 10*time.Minute {
 		t.Fatalf("prompt expires in = %s", prompt.ExpiresIn)
 	}
-	if got := polls.Load(); got != 2 {
-		t.Fatalf("poll count = %d, want 2", got)
+	if got := polls.Load(); got != 3 {
+		t.Fatalf("poll count = %d, want 3", got)
+	}
+	if waits[0] != time.Second || waits[1] != 6*time.Second || waits[2] != 6*time.Second {
+		t.Fatalf("poll waits = %v, want [1s 6s 6s]", waits)
 	}
 }
 

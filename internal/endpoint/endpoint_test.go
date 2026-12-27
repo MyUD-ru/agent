@@ -87,9 +87,9 @@ func TestValidateBrowserURL(t *testing.T) {
 		in      string
 		wantErr bool
 	}{
-		{name: "https with query", in: "https://myud.ru/cabinet/agents/link?code=ABCD"},
+		{name: "https with query", in: "https://myud.ru/agent/link?code=ABCD"},
 		{name: "loopback http", in: "http://localhost:8000/link?code=ABCD"},
-		{name: "remote http", in: "http://myud.ru/cabinet/agents/link", wantErr: true},
+		{name: "remote http", in: "http://myud.ru/agent/link", wantErr: true},
 		{name: "user info", in: "https://user:pass@myud.ru/link", wantErr: true},
 		{name: "missing host", in: "https:///link", wantErr: true},
 		{name: "empty", in: "", wantErr: true},

@@ -199,10 +199,11 @@ func runAgent(args []string, stderr io.Writer) int {
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	runner, err := agent.New(agent.Config{
-		WSURL:   st.WSURL,
-		Token:   st.Token,
-		Version: buildinfo.Version,
-		Logger:  logger,
+		WSURL:              st.WSURL,
+		Token:              st.Token,
+		Version:            buildinfo.Version,
+		Logger:             logger,
+		OnConnectionChange: notifySystemd,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "myud: invalid pairing state: %v\n", err)

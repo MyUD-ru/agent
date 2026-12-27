@@ -119,6 +119,92 @@ func TestAgentStopsOnRejectedCredentials(t *testing.T) {
 	}
 }
 
+func TestAgentWaitsForRetryAfter(t *testing.T) {
+	t.Parallel()
+	request := make(chan struct{}, 2)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		select {
+		case request <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	_, cancel, runErr := startTestAgent(t, srv, "test-token", time.Millisecond, nil)
+	defer cancel()
+	select {
+	case <-request:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent did not attempt the handshake")
+	}
+	select {
+	case <-request:
+		t.Fatal("agent retried before Retry-After elapsed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	waitAgentStopped(t, runErr)
+}
+
+func TestAgentRejectsStreamAboveCapacity(t *testing.T) {
+	t.Parallel()
+	checked := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.CloseNow()
+		session, err := yamux.Client(websocket.NetConn(r.Context(), ws, websocket.MessageBinary), testYamuxConfig())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer session.Close()
+
+		control, err := session.OpenStream()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := json.NewEncoder(control).Encode(protocol.Config{Type: protocol.TypeConfig}); err != nil {
+			t.Error(err)
+			return
+		}
+		for i := 0; i < maxDataStreams; i++ {
+			if _, err := session.OpenStream(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		extra, err := session.OpenStream()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = extra.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Errorf("extra stream read error = %v, want EOF", err)
+		}
+		close(checked)
+		<-session.CloseChan()
+	}))
+	defer srv.Close()
+
+	_, cancel, runErr := startTestAgent(t, srv, "test-token", time.Hour, nil)
+	defer cancel()
+	select {
+	case <-checked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the hub to check the stream limit")
+	}
+	cancel()
+	waitAgentStopped(t, runErr)
+}
+
 func TestNextDelay(t *testing.T) {
 	t.Parallel()
 	if got := nextDelay(time.Second, 5*time.Second); got != 2*time.Second {
@@ -253,7 +339,7 @@ func (h *testHub) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.successOnce.Do(func() { close(h.success) })
-	<-r.Context().Done()
+	<-session.CloseChan()
 }
 
 func (h *testHub) fail(err error) {
@@ -343,6 +429,9 @@ func roundTrip(session *yamux.Session, targetID, payload string) error {
 	}
 	if _, err := stream.Write([]byte(payload)); err != nil {
 		return fmt.Errorf("write payload for %s: %w", targetID, err)
+	}
+	if err := stream.Close(); err != nil {
+		return fmt.Errorf("half-close stream for %s: %w", targetID, err)
 	}
 	got := make([]byte, len(payload))
 	if _, err := io.ReadFull(stream, got); err != nil {

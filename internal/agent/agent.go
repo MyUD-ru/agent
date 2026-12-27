@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,13 +28,18 @@ import (
 	"github.com/MyUD-ru/agent/internal/tunnel"
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
+	"golang.org/x/time/rate"
 )
 
 const (
-	defaultMinReconnect = time.Second
-	defaultMaxReconnect = 5 * time.Minute
-	defaultStableAfter  = 30 * time.Second
-	maxControlBytes     = 1 << 20
+	defaultMinReconnect      = time.Second
+	defaultMaxReconnect      = 5 * time.Minute
+	defaultStableAfter       = 30 * time.Second
+	maxControlBytes          = 1 << 20
+	maxWebSocketMessageBytes = 1 << 20
+	controlTimeout           = 15 * time.Second
+	maxDataStreams           = 32
+	maxTrackedStreams        = 2*maxDataStreams + 1
 )
 
 // ErrUnauthorized means the hub rejected the agent token. The agent must not
@@ -48,6 +54,8 @@ type Config struct {
 	Logger     *slog.Logger
 	HTTPClient *http.Client
 
+	OnConnectionChange func(connected bool)
+
 	MinReconnect time.Duration
 	MaxReconnect time.Duration
 	StableAfter  time.Duration
@@ -56,14 +64,15 @@ type Config struct {
 // Agent owns the reconnect loop and tunnel sessions. A single Agent may run
 // for the lifetime of a service process.
 type Agent struct {
-	wsURL        string
-	token        string
-	version      string
-	logger       *slog.Logger
-	httpClient   *http.Client
-	minReconnect time.Duration
-	maxReconnect time.Duration
-	stableAfter  time.Duration
+	wsURL              string
+	token              string
+	version            string
+	logger             *slog.Logger
+	httpClient         *http.Client
+	minReconnect       time.Duration
+	maxReconnect       time.Duration
+	stableAfter        time.Duration
+	onConnectionChange func(bool)
 }
 
 // New validates the runtime configuration.
@@ -100,18 +109,22 @@ func New(cfg Config) (*Agent, error) {
 		clone := *httpClient
 		httpClient = &clone
 	}
+	if httpClient.Timeout <= 0 {
+		httpClient.Timeout = 30 * time.Second
+	}
 	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	return &Agent{
-		wsURL:        cfg.WSURL,
-		token:        cfg.Token,
-		version:      cfg.Version,
-		logger:       logger,
-		httpClient:   httpClient,
-		minReconnect: cfg.MinReconnect,
-		maxReconnect: cfg.MaxReconnect,
-		stableAfter:  cfg.StableAfter,
+		wsURL:              cfg.WSURL,
+		token:              cfg.Token,
+		version:            cfg.Version,
+		logger:             logger,
+		httpClient:         httpClient,
+		minReconnect:       cfg.MinReconnect,
+		maxReconnect:       cfg.MaxReconnect,
+		stableAfter:        cfg.StableAfter,
+		onConnectionChange: cfg.OnConnectionChange,
 	}, nil
 }
 
@@ -120,9 +133,9 @@ func New(cfg Config) (*Agent, error) {
 // the token is rejected; the caller should stop and require a new login.
 func (a *Agent) Run(ctx context.Context) error {
 	delay := a.minReconnect
-	for {
-		started := time.Now()
-		err := a.runOnce(ctx)
+	a.reportConnection(false)
+	for ctx.Err() == nil {
+		readyFor, retryAfter, err := a.runOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -132,11 +145,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		if errors.Is(err, ErrUnauthorized) {
 			return err
 		}
-		stable := time.Since(started) >= a.stableAfter
+		stable := readyFor >= a.stableAfter
 		if stable {
 			delay = a.minReconnect
 		}
 		wait := jitter(delay)
+		if retryAfter > 0 {
+			// Spread reconnects even when the hub sends the same Retry-After to every agent.
+			wait = max(wait, retryAfter+jitter(min(retryAfter/10, 30*time.Second)))
+		}
 		a.logger.Warn("agent connection ended; retrying",
 			"error", err,
 			"retry_in", wait.Round(time.Millisecond),
@@ -148,11 +165,18 @@ func (a *Agent) Run(ctx context.Context) error {
 			delay = nextDelay(delay, a.maxReconnect)
 		}
 	}
+	return ctx.Err()
 }
 
-func (a *Agent) runOnce(parentCtx context.Context) error {
-	ctx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
+func (a *Agent) reportConnection(connected bool) {
+	if a.onConnectionChange != nil {
+		a.onConnectionChange(connected)
+	}
+}
+
+func (a *Agent) runOnce(parentCtx context.Context) (readyFor, retryAfter time.Duration, err error) {
+	ctx, cancel := context.WithCancelCause(parentCtx)
+	defer cancel(nil)
 
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+a.token)
@@ -165,96 +189,107 @@ func (a *Agent) runOnce(parentCtx context.Context) error {
 	})
 	if err != nil {
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			return fmt.Errorf("%w (HTTP %d)", ErrUnauthorized, resp.StatusCode)
+			return 0, 0, fmt.Errorf("%w (HTTP %d)", ErrUnauthorized, resp.StatusCode)
 		}
 		if resp != nil {
-			return fmt.Errorf("websocket handshake failed (HTTP %d): %w", resp.StatusCode, err)
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+				retryAfter = retryAfterDelay(resp.Header.Get("Retry-After"), time.Now())
+			}
+			return 0, retryAfter, fmt.Errorf("websocket handshake failed (HTTP %d)", resp.StatusCode)
 		}
-		return fmt.Errorf("websocket dial: %w", err)
+		return 0, 0, fmt.Errorf("websocket dial: %w", err)
 	}
-	defer wsConn.Close(websocket.StatusNormalClosure, "")
 
 	netConn := websocket.NetConn(ctx, wsConn, websocket.MessageBinary)
-	session, err := yamux.Server(netConn, yamuxConfig())
+	wsConn.SetReadLimit(maxWebSocketMessageBytes)
+	transport := &sessionTransport{Conn: netConn, ws: wsConn}
+	session, err := yamux.Server(transport, yamuxConfig())
 	if err != nil {
-		return fmt.Errorf("yamux session: %w", err)
+		_ = transport.Close()
+		return 0, 0, fmt.Errorf("yamux session: %w", err)
 	}
 
 	var wg sync.WaitGroup
-	cleanup := func() {
-		cancel()
+	var readyAt time.Time
+	defer func() {
+		endedAt := time.Now()
+		cancel(nil)
 		_ = session.Close()
-		_ = wsConn.Close(websocket.StatusNormalClosure, "")
 		wg.Wait()
-	}
-	defer cleanup()
-
-	control, err := session.AcceptStreamWithContext(ctx)
-	if err != nil {
-		if parentCtx.Err() != nil {
-			return parentCtx.Err()
+		if !readyAt.IsZero() {
+			a.reportConnection(false)
+			readyFor = endedAt.Sub(readyAt)
 		}
-		return fmt.Errorf("accept control stream: %w", err)
+	}()
+
+	startup, stopStartup := context.WithTimeout(ctx, controlTimeout)
+	control, err := session.AcceptStreamWithContext(startup)
+	stopStartup()
+	if err != nil {
+		return 0, 0, fmt.Errorf("accept control stream: %w", err)
 	}
-	if err := json.NewEncoder(control).Encode(protocol.Hello{
+	_ = control.SetReadDeadline(time.Now().Add(controlTimeout))
+	if err := writeControl(control, protocol.Hello{
 		Type:     protocol.TypeHello,
 		Protocol: protocol.Version,
 		Version:  a.version,
 		Platform: runtime.GOOS,
 		Arch:     runtime.GOARCH,
 	}); err != nil {
-		return fmt.Errorf("send hello: %w", err)
+		return 0, 0, fmt.Errorf("send hello: %w", err)
 	}
 
 	registry := tunnel.NewRegistry()
 	handler := tunnel.NewHandler(registry, a.logger)
-	controlErr := make(chan error, 1)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := a.readControl(ctx, control, registry); err != nil {
-			if ctx.Err() == nil {
-				select {
-				case controlErr <- err:
-				default:
-				}
-				cancel()
-			}
-		}
+		err := a.readControl(ctx, control, registry, func() {
+			readyAt = time.Now()
+			a.logger.Info("connected to hub")
+			a.reportConnection(true)
+		})
+		cancel(fmt.Errorf("control stream: %w", err))
 	}()
 
-	a.logger.Info("connected to hub")
-
+	active := make(chan struct{}, maxDataStreams)
+	streamRate := rate.NewLimiter(32, 64)
 	for {
 		stream, err := session.AcceptStreamWithContext(ctx)
 		if err != nil {
-			select {
-			case cerr := <-controlErr:
-				if cerr != nil {
-					return fmt.Errorf("control stream: %w", cerr)
-				}
-			default:
+			if cause := context.Cause(ctx); cause != nil {
+				return 0, 0, cause
 			}
-			if parentCtx.Err() != nil {
-				return parentCtx.Err()
-			}
-			return fmt.Errorf("accept data stream: %w", err)
+			return 0, 0, fmt.Errorf("accept data stream: %w", err)
+		}
+		if !streamRate.Allow() || session.NumStreams() > maxTrackedStreams {
+			return 0, 0, errors.New("hub exceeded the data stream limits")
+		}
+		select {
+		case active <- struct{}{}:
+		default:
+			_ = stream.Close()
+			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { <-active }()
 			handler.Serve(ctx, stream)
 		}()
 	}
 }
 
-func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunnel.Registry) error {
+func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunnel.Registry, onReady func()) error {
 	scanner := bufio.NewScanner(stream)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxControlBytes)
-	encoder := json.NewEncoder(stream)
+	scanner.Buffer(make([]byte, 0, 4<<10), maxControlBytes)
+	messageRate := rate.NewLimiter(4, 8)
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if !messageRate.Allow() {
+			return errors.New("hub exceeded the control message rate limit")
 		}
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -268,7 +303,7 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 			continue
 		}
 		if envelope.Type != protocol.TypeConfig {
-			a.logger.Debug("ignoring control message", "type", envelope.Type)
+			a.logger.Debug("ignoring unknown control message type")
 			continue
 		}
 		var cfg protocol.Config
@@ -281,11 +316,16 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 			continue
 		}
 		a.logger.Info("target configuration updated", "revision", cfg.Revision, "targets", registry.Len())
-		if err := encoder.Encode(protocol.ConfigAck{
+		if err := writeControl(stream, protocol.ConfigAck{
 			Type:     protocol.TypeConfigAck,
 			Revision: cfg.Revision,
 		}); err != nil {
 			return err
+		}
+		if onReady != nil {
+			_ = stream.SetReadDeadline(time.Time{})
+			onReady()
+			onReady = nil
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -294,12 +334,42 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 	return io.EOF
 }
 
+func writeControl(stream net.Conn, message any) error {
+	_ = stream.SetWriteDeadline(time.Now().Add(controlTimeout))
+	return json.NewEncoder(stream).Encode(message)
+}
+
+// Close the underlying socket before yamux waits for its transport loops.
+type sessionTransport struct {
+	net.Conn
+	ws *websocket.Conn
+}
+
+func (t *sessionTransport) Close() error {
+	err := t.ws.CloseNow()
+	_ = t.Conn.Close()
+	return err
+}
+
+func retryAfterDelay(value string, now time.Time) time.Duration {
+	const maxRetryAfter = 24 * time.Hour
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64(maxRetryAfter/time.Second))) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return min(max(date.Sub(now), 0), maxRetryAfter)
+	}
+	return 0
+}
+
 func yamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = 25 * time.Second
 	cfg.ConnectionWriteTimeout = 10 * time.Second
+	cfg.AcceptBacklog = maxDataStreams
+	cfg.StreamCloseTimeout = 10 * time.Second
 	return cfg
 }
 

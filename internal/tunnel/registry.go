@@ -13,6 +13,8 @@ import (
 	"github.com/MyUD-ru/agent/internal/protocol"
 )
 
+const maxTargets = 4096
+
 // Registry holds the current target list. Updates replace the whole list
 // atomically; existing data streams keep using the target they already dialed.
 type Registry struct {
@@ -29,6 +31,9 @@ func NewRegistry() *Registry {
 // invalid target rejects the whole update, including its address host:port.
 // Addresses may be any IPv4, IPv6 or hostname, not only localhost.
 func (r *Registry) Update(targets []protocol.Target) error {
+	if len(targets) > maxTargets {
+		return fmt.Errorf("target count exceeds %d", maxTargets)
+	}
 	next := make(map[string]protocol.Target, len(targets))
 	for _, target := range targets {
 		target.ID = strings.TrimSpace(target.ID)
@@ -36,6 +41,9 @@ func (r *Registry) Update(targets []protocol.Target) error {
 		target.Address = strings.TrimSpace(target.Address)
 		if target.ID == "" {
 			return fmt.Errorf("target id is empty")
+		}
+		if len(target.ID) > 256 || len(target.Address) > 512 {
+			return errors.New("target id or address is too long")
 		}
 		if _, exists := next[target.ID]; exists {
 			return fmt.Errorf("duplicate target id %q", target.ID)
@@ -80,7 +88,7 @@ func validateAddress(address string) (string, error) {
 	if host == "" {
 		return "", errors.New("address host is empty")
 	}
-	if strings.ContainsAny(host, "/\\@?# \t\r\n") {
+	if strings.ContainsAny(host, "/\\@?# \t\r\n\x00") {
 		return "", errors.New("address host contains invalid characters")
 	}
 	number, err := strconv.Atoi(port)

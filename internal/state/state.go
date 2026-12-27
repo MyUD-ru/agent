@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 
 // ErrNotLinked means no local pairing state exists yet.
 var ErrNotLinked = errors.New("agent is not linked")
+
+const maxStateBytes = 256 << 10
 
 // State is the persisted pairing result. It may be read only by the agent's
 // system user.
@@ -70,12 +73,30 @@ func Load(path string) (*State, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("state path %s is not a regular file", path)
 	}
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrNotLinked, err)
+		}
+		return nil, fmt.Errorf("open state %s: %w", path, err)
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat open state %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("state path %s is not a regular file", path)
+	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("state file %s is accessible to other users; run chmod 600", path)
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read state %s: %w", path, err)
+	}
+	if len(data) > maxStateBytes {
+		return nil, fmt.Errorf("state file %s exceeds %d bytes", path, maxStateBytes)
 	}
 	var st State
 	if err := json.Unmarshal(data, &st); err != nil {
@@ -91,6 +112,14 @@ func Save(path string, st *State) error {
 	}
 	if st == nil {
 		return fmt.Errorf("state is nil")
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+	data = append(data, '\n')
+	if len(data) > maxStateBytes {
+		return fmt.Errorf("state exceeds %d bytes", maxStateBytes)
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -108,12 +137,9 @@ func Save(path string, st *State) error {
 		_ = tmp.Close()
 		return fmt.Errorf("set state permissions: %w", err)
 	}
-	enc := json.NewEncoder(tmp)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(st); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("encode state: %w", err)
+		return fmt.Errorf("write state: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MyUD-ru/agent/internal/protocol"
@@ -20,6 +21,8 @@ const (
 	defaultDialTimeout   = 10 * time.Second
 	streamHeaderTimeout  = 10 * time.Second
 	maxStreamHeaderBytes = 16 << 10
+	streamIdleTimeout    = 5 * time.Minute
+	halfCloseTimeout     = 30 * time.Second
 )
 
 // Handler serves hub-opened data streams. It only dials targets present in the
@@ -46,40 +49,39 @@ func NewHandler(registry *Registry, logger *slog.Logger) *Handler {
 // Serve reads the stream's open header, dials its target and proxies bytes in
 // both directions until both sides finish or ctx is canceled.
 func (h *Handler) Serve(ctx context.Context, stream net.Conn) {
-	targetID, reader, err := h.readOpen(stream)
+	defer stream.Close()
+	targetID, reader, err := h.readOpen(ctx, stream)
 	if err != nil {
-		h.logger.Warn("invalid data stream", "error", err)
-		_ = stream.Close()
+		h.logger.Debug("invalid data stream", "error", err)
 		return
 	}
 	target, ok := h.registry.Lookup(targetID)
 	if !ok {
-		h.logger.Warn("unknown target", "target_id", targetID)
-		_ = stream.Close()
+		h.logger.Debug("unknown target")
 		return
 	}
 	dialer := net.Dialer{Timeout: h.dialTimeout, KeepAlive: 30 * time.Second}
 	targetConn, err := dialer.DialContext(ctx, "tcp", target.Address)
 	if err != nil {
-		h.logger.Warn("dial target failed", "target_id", target.ID, "error", err)
-		_ = stream.Close()
+		h.logger.Debug("dial target failed", "target_id", target.ID, "error", err)
 		return
 	}
-	defer func() {
-		_ = targetConn.Close()
-		_ = stream.Close()
-	}()
-	h.proxy(ctx, stream, targetConn, reader)
+	proxy(ctx, stream, targetConn, reader, streamIdleTimeout, halfCloseTimeout)
 }
 
-func (h *Handler) readOpen(stream net.Conn) (string, *bufio.Reader, error) {
+func (h *Handler) readOpen(ctx context.Context, stream net.Conn) (string, *bufio.Reader, error) {
 	if err := stream.SetReadDeadline(time.Now().Add(streamHeaderTimeout)); err != nil {
 		return "", nil, fmt.Errorf("set header deadline: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = stream.SetReadDeadline(time.Now()) })
+	defer stop()
 	reader := bufio.NewReaderSize(stream, 4<<10)
 	line, err := readLineLimited(reader, maxStreamHeaderBytes)
 	if err != nil {
 		return "", nil, fmt.Errorf("read open header: %w", err)
+	}
+	if ctx.Err() != nil {
+		return "", nil, ctx.Err()
 	}
 	if err := stream.SetReadDeadline(time.Time{}); err != nil {
 		return "", nil, fmt.Errorf("clear header deadline: %w", err)
@@ -112,42 +114,84 @@ func readLineLimited(reader *bufio.Reader, max int) ([]byte, error) {
 	}
 }
 
-func (h *Handler) proxy(ctx context.Context, stream net.Conn, target net.Conn, fromStream io.Reader) {
-	stop := context.AfterFunc(ctx, func() {
-		_ = stream.Close()
-		_ = target.Close()
-	})
-	defer stop()
-
+func proxy(ctx context.Context, stream net.Conn, target net.Conn, fromStream io.Reader, idleTimeout, drainTimeout time.Duration) {
+	started := time.Now()
+	var lastActivity atomic.Int64
+	results := make(chan error, 2)
 	var wg sync.WaitGroup
+	defer func() {
+		// yamux Close is a half-close. Deadlines also unblock pending reads.
+		_ = stream.SetDeadline(time.Now())
+		_ = target.Close()
+		wg.Wait()
+	}()
+
+	copySide := func(dst io.Writer, src io.Reader, closeWrite func() error) {
+		writer := activityWriter{Writer: dst, started: started, lastActivity: &lastActivity}
+		_, err := io.Copy(writer, src)
+		if err == nil {
+			err = closeWrite()
+		}
+		results <- err
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(target, fromStream)
-		if err != nil {
-			_ = target.Close()
-			_ = stream.Close()
-			return
-		}
-		closeWrite(target)
+		copySide(target, fromStream, func() error { return closeWrite(target) })
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(stream, target)
-		if err != nil {
-			_ = stream.Close()
-			_ = target.Close()
-			return
-		}
-		// yamux Stream.Close is a graceful write-side close; the other
-		// goroutine may still be reading from the stream.
-		_ = stream.Close()
+		copySide(stream, target, stream.Close)
 	}()
-	wg.Wait()
+
+	timer := time.NewTimer(idleTimeout)
+	defer timer.Stop()
+	var drainDeadline time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case err := <-results:
+			if err != nil || !drainDeadline.IsZero() {
+				return
+			}
+			drainDeadline = time.Now().Add(drainTimeout)
+			timer.Reset(min(drainTimeout, idleTimeout-time.Since(started)+time.Duration(lastActivity.Load())))
+		case <-timer.C:
+			wait := idleTimeout - time.Since(started) + time.Duration(lastActivity.Load())
+			if !drainDeadline.IsZero() {
+				wait = min(wait, time.Until(drainDeadline))
+			}
+			if wait <= 0 {
+				return
+			}
+			timer.Reset(wait)
+		}
+	}
 }
 
-func closeWrite(conn net.Conn) {
-	if writer, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = writer.CloseWrite()
+type activityWriter struct {
+	io.Writer
+	started      time.Time
+	lastActivity *atomic.Int64
+}
+
+func (w activityWriter) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	if n > 0 {
+		elapsed := int64(time.Since(w.started))
+		for previous := w.lastActivity.Load(); elapsed > previous; previous = w.lastActivity.Load() {
+			if w.lastActivity.CompareAndSwap(previous, elapsed) {
+				break
+			}
+		}
 	}
+	return n, err
+}
+
+func closeWrite(conn net.Conn) error {
+	if writer, ok := conn.(interface{ CloseWrite() error }); ok {
+		return writer.CloseWrite()
+	}
+	return conn.Close()
 }
