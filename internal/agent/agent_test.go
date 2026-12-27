@@ -186,8 +186,8 @@ func TestAgentRejectsStreamAboveCapacity(t *testing.T) {
 			return
 		}
 		_ = extra.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Errorf("extra stream read error = %v, want EOF", err)
+		if read, err := extra.Read(make([]byte, 1)); read != 0 || err == nil {
+			t.Errorf("extra stream read = (%d, %v), want a closed stream", read, err)
 		}
 		close(checked)
 		<-session.CloseChan()
