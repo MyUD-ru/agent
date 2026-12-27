@@ -64,6 +64,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStatus(args[1:], stdout, stderr)
 	case "update":
 		return runUpdate(args[1:], stdout, stderr)
+	case "uninstall":
+		return runUninstall(args[1:], os.Stdin, stdout, stderr)
 	default:
 		errOut := newPrinter(stderr)
 		errOut.failureBlock(fmt.Sprintf("Неизвестная команда «%s»", args[0]), nil, false,

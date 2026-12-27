@@ -186,6 +186,40 @@ func (c *Client) Link(ctx context.Context, opts Options) (*Result, error) {
 	}
 }
 
+// Status reports whether token still belongs to a linked agent. A 401/403
+// response means the agent was detached; other errors are returned to the
+// caller so uninstall can refuse to guess about a remote state.
+func (c *Client) Status(ctx context.Context, token string) (bool, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false, errors.New("agent token is empty")
+	}
+	ctx, cancel := context.WithTimeout(ctx, pairRequestTimeout)
+	defer cancel()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+protocol.PairStatusPath, nil)
+	if err != nil {
+		return false, fmt.Errorf("build %s request: %w", protocol.PairStatusPath, err)
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("User-Agent", c.userAgent)
+
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return false, fmt.Errorf("request %s: %w", protocol.PairStatusPath, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		return false, nil
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return false, fmt.Errorf("request %s returned HTTP %d", protocol.PairStatusPath, response.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBytes))
+	return true, nil
+}
+
 func pairingDuration(seconds int) time.Duration {
 	return time.Duration(min(max(seconds, 0), int(maxPairingLifetime/time.Second))) * time.Second
 }

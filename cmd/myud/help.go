@@ -17,6 +17,7 @@ func usage(w io.Writer) {
 	p.item("run", "Запустить агента (обычно им управляет служба)", 10)
 	p.item("status", "Показать, привязана ли машина", 10)
 	p.item("update", "Проверить и установить обновление", 10)
+	p.item("uninstall", "Полностью удалить агент с машины", 10)
 	p.item("version", "Показать версию", 10)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  "+p.bold("Справка по команде"))
@@ -24,6 +25,7 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, "    %s\n", p.command("myud run --help"))
 	fmt.Fprintf(w, "    %s\n", p.command("myud status --help"))
 	fmt.Fprintf(w, "    %s\n", p.command("myud update --help"))
+	fmt.Fprintf(w, "    %s\n", p.command("myud uninstall --help"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  "+p.bold("Для опытных пользователей (переменные окружения)"))
 	p.item("MYUD_CONFIG", "файл с данными привязки", 13)
@@ -95,4 +97,26 @@ func updateUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  После установки агент проверяет обновления раз в сутки через")
 	fmt.Fprintln(w, "  systemd-таймер и устанавливает новую версию автоматически.")
+}
+
+func uninstallUsage(w io.Writer) {
+	p := newPrinter(w)
+	p.title("Удаление агента MyUD")
+	fmt.Fprintln(w)
+	p.flags("myud uninstall [параметры]", []flagHelp{
+		{label: "--verbose", description: "показать технические подробности"},
+		{label: "--help", description: "показать эту справку"},
+	})
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  Команда полностью удаляет службу, таймер, программу, файл привязки")
+	fmt.Fprintln(w, "  и все локальные настройки MyUD Agent.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  Сначала отвяжите агента в разделе «Агенты» на myud.ru. Если локальная")
+	fmt.Fprintln(w, "  привязка ещё существует, команда проверит её на сервере и не позволит")
+	fmt.Fprintln(w, "  удалить агент, пока он не отвязан.")
+	fmt.Fprintln(w, "  Затем потребуется два подтверждения разными фразами в интерактивном")
+	fmt.Fprintln(w, "  терминале; конвейер и перенаправленный ввод не подходят.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  Для удаления нужны права администратора:")
+	fmt.Fprintf(w, "      %s\n", p.command("sudo myud uninstall"))
 }

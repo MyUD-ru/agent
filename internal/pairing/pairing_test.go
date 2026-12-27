@@ -221,6 +221,53 @@ func TestNewRejectsPlainHTTPForPublicHost(t *testing.T) {
 	}
 }
 
+func TestStatusChecksLinkState(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc(protocol.PairStatusPath, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			t.Errorf("status method = %s, want POST", request.Method)
+		}
+		switch request.Header.Get("Authorization") {
+		case "Bearer active":
+			writer.WriteHeader(http.StatusOK)
+		case "Bearer server-error":
+			writer.WriteHeader(http.StatusInternalServerError)
+		default:
+			writer.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+	client, err := New(server.URL, server.Client(), "myud/test")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	linked, err := client.Status(context.Background(), "active")
+	if err != nil {
+		t.Fatalf("Status(active): %v", err)
+	}
+	if !linked {
+		t.Fatal("Status(active) = false, want true")
+	}
+
+	linked, err = client.Status(context.Background(), "revoked")
+	if err != nil {
+		t.Fatalf("Status(revoked): %v", err)
+	}
+	if linked {
+		t.Fatal("Status(revoked) = true, want false")
+	}
+
+	if _, err := client.Status(context.Background(), "server-error"); err == nil {
+		t.Fatal("Status(server-error) succeeded")
+	}
+	if _, err := client.Status(context.Background(), ""); err == nil {
+		t.Fatal("Status with empty token succeeded")
+	}
+}
+
 func writeTestJSON(t *testing.T, w http.ResponseWriter, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")

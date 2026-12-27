@@ -10,10 +10,12 @@ const (
 	// Version is the version of the agent wire protocol.
 	Version = 1
 
-	// PairStartPath and PairPollPath are the JSON endpoints used for device
-	// pairing. They are served by MyUD under the configured base URL.
-	PairStartPath = "/agent/pair/start"
-	PairPollPath  = "/agent/pair/poll"
+	// PairStartPath, PairPollPath and PairStatusPath are the JSON endpoints
+	// used for device pairing and checking whether the pairing is still active.
+	// They are served by MyUD under the configured base URL.
+	PairStartPath  = "/agent/pair/start"
+	PairPollPath   = "/agent/pair/poll"
+	PairStatusPath = "/agent/pair/status"
 
 	// Pair statuses returned by the poll endpoint.
 	StatusPending  = "pending"
