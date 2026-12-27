@@ -28,6 +28,7 @@ const (
 	TypeHello     = "hello"
 	TypeConfig    = "config"
 	TypeConfigAck = "config_ack"
+	TypeMetrics   = "metrics"
 	TypeOpen      = "open"
 )
 
@@ -101,6 +102,43 @@ type Target struct {
 type ConfigAck struct {
 	Type     string `json:"type"`
 	Revision uint64 `json:"revision"`
+}
+
+// Metrics is an optional periodic summary of load on the agent's machine.
+// Every value is optional: unavailable metrics are omitted from the message.
+// The hub keeps only the latest summary per agent.
+type Metrics struct {
+	Type                 string   `json:"type,omitempty"`
+	CPUPercent           *float64 `json:"cpu_percent,omitempty"`
+	CPUCores             *int     `json:"cpu_cores,omitempty"`
+	Load1                *float64 `json:"load1,omitempty"`
+	Load5                *float64 `json:"load5,omitempty"`
+	Load15               *float64 `json:"load15,omitempty"`
+	MemoryTotalBytes     *uint64  `json:"memory_total_bytes,omitempty"`
+	MemoryFreeBytes      *uint64  `json:"memory_free_bytes,omitempty"`
+	MemoryAvailableBytes *uint64  `json:"memory_available_bytes,omitempty"`
+	SwapTotalBytes       *uint64  `json:"swap_total_bytes,omitempty"`
+	SwapFreeBytes        *uint64  `json:"swap_free_bytes,omitempty"`
+	DiskTotalBytes       *uint64  `json:"disk_total_bytes,omitempty"`
+	DiskFreeBytes        *uint64  `json:"disk_free_bytes,omitempty"`
+	UptimeSeconds        *uint64  `json:"uptime_seconds,omitempty"`
+}
+
+// HasValues reports whether at least one metric is present.
+func (m Metrics) HasValues() bool {
+	return m.CPUPercent != nil ||
+		m.CPUCores != nil ||
+		m.Load1 != nil ||
+		m.Load5 != nil ||
+		m.Load15 != nil ||
+		m.MemoryTotalBytes != nil ||
+		m.MemoryFreeBytes != nil ||
+		m.MemoryAvailableBytes != nil ||
+		m.SwapTotalBytes != nil ||
+		m.SwapFreeBytes != nil ||
+		m.DiskTotalBytes != nil ||
+		m.DiskFreeBytes != nil ||
+		m.UptimeSeconds != nil
 }
 
 // Open is the first JSON line on every data stream opened by the hub. Raw

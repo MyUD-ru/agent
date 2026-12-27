@@ -119,6 +119,130 @@ func TestAgentStopsOnRejectedCredentials(t *testing.T) {
 	}
 }
 
+func TestAgentSendsMetrics(t *testing.T) {
+	t.Parallel()
+	const token = "metrics-token"
+	received := make(chan protocol.Metrics, 4)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/ws" || r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("accept websocket: %v", err)
+			return
+		}
+		defer func() { _ = ws.CloseNow() }()
+		session, err := yamux.Client(websocket.NetConn(r.Context(), ws, websocket.MessageBinary), testYamuxConfig())
+		if err != nil {
+			t.Errorf("yamux client: %v", err)
+			return
+		}
+		defer func() { _ = session.Close() }()
+
+		control, err := session.OpenStream()
+		if err != nil {
+			t.Errorf("open control stream: %v", err)
+			return
+		}
+		encoder := json.NewEncoder(control)
+		decoder := json.NewDecoder(control)
+		if err := encoder.Encode(protocol.Config{Type: protocol.TypeConfig, Revision: 1}); err != nil {
+			t.Errorf("send config: %v", err)
+			return
+		}
+		var hello protocol.Hello
+		if err := decodeWithDeadline(control, decoder, &hello, 5*time.Second); err != nil {
+			t.Errorf("read hello: %v", err)
+			return
+		}
+		if hello.Type != protocol.TypeHello || hello.Protocol != protocol.Version {
+			t.Errorf("unexpected hello: %+v", hello)
+			return
+		}
+		if err := readConfigAck(control, decoder, 1); err != nil {
+			t.Errorf("read config ack: %v", err)
+			return
+		}
+		for {
+			var raw json.RawMessage
+			if err := decodeWithDeadline(control, decoder, &raw, 5*time.Second); err != nil {
+				return
+			}
+			var summary protocol.Metrics
+			if err := json.Unmarshal(raw, &summary); err != nil {
+				continue
+			}
+			if summary.Type != protocol.TypeMetrics {
+				continue
+			}
+			select {
+			case received <- summary:
+			default:
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cpu := 12.5
+	cores := 8
+	load1 := 0.42
+	memoryTotal := uint64(8 << 30)
+	memoryAvailable := uint64(3 << 30)
+	source := staticMetricsSource{summary: protocol.Metrics{
+		CPUPercent:           &cpu,
+		CPUCores:             &cores,
+		Load1:                &load1,
+		MemoryTotalBytes:     &memoryTotal,
+		MemoryAvailableBytes: &memoryAvailable,
+	}}
+	wsURL := "wss://" + strings.TrimPrefix(srv.URL, "https://") + "/agent/ws"
+	ag, err := New(Config{
+		WSURL:           wsURL,
+		Token:           token,
+		Version:         "test",
+		HTTPClient:      srv.Client(),
+		MetricsSource:   source,
+		MetricsInterval: 10 * time.Millisecond,
+		MinReconnect:    time.Second,
+		MaxReconnect:    time.Second,
+		StableAfter:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	errCh := make(chan error, 1)
+	go func() { errCh <- ag.Run(ctx) }()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-received:
+			if got.Type != protocol.TypeMetrics {
+				t.Fatalf("message type = %q, want %q", got.Type, protocol.TypeMetrics)
+			}
+			if got.CPUPercent == nil || *got.CPUPercent != cpu {
+				t.Fatalf("cpu_percent = %v, want %v", got.CPUPercent, cpu)
+			}
+			if got.CPUCores == nil || *got.CPUCores != cores {
+				t.Fatalf("cpu_cores = %v, want %d", got.CPUCores, cores)
+			}
+			if got.MemoryTotalBytes == nil || *got.MemoryTotalBytes != memoryTotal {
+				t.Fatalf("memory_total_bytes = %v, want %d", got.MemoryTotalBytes, memoryTotal)
+			}
+			if got.MemoryAvailableBytes == nil || *got.MemoryAvailableBytes != memoryAvailable {
+				t.Fatalf("memory_available_bytes = %v, want %d", got.MemoryAvailableBytes, memoryAvailable)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for a metrics message")
+		}
+	}
+	cancel()
+	waitAgentStopped(t, errCh)
+}
+
 func TestAgentWaitsForRetryAfter(t *testing.T) {
 	t.Parallel()
 	request := make(chan struct{}, 2)
@@ -370,12 +494,8 @@ func (h *testHub) runSession(session *yamux.Session) error {
 	if hello.Type != protocol.TypeHello || hello.Protocol != protocol.Version || hello.Version != "test" {
 		return fmt.Errorf("unexpected hello: %+v", hello)
 	}
-	var ack protocol.ConfigAck
-	if err := decodeWithDeadline(control, controlDecoder, &ack, 5*time.Second); err != nil {
+	if err := readConfigAck(control, controlDecoder, 1); err != nil {
 		return fmt.Errorf("read first config ack: %w", err)
-	}
-	if ack.Type != protocol.TypeConfigAck || ack.Revision != 1 {
-		return fmt.Errorf("unexpected first config ack: %+v", ack)
 	}
 
 	if err := roundTrip(session, "echo-1", "hello from target 1"); err != nil {
@@ -396,12 +516,8 @@ func (h *testHub) runSession(session *yamux.Session) error {
 	}); err != nil {
 		return fmt.Errorf("send config revision 2: %w", err)
 	}
-	ack = protocol.ConfigAck{}
-	if err := decodeWithDeadline(control, controlDecoder, &ack, 5*time.Second); err != nil {
+	if err := readConfigAck(control, controlDecoder, 2); err != nil {
 		return fmt.Errorf("read second config ack: %w", err)
-	}
-	if ack.Type != protocol.TypeConfigAck || ack.Revision != 2 {
-		return fmt.Errorf("unexpected second config ack: %+v", ack)
 	}
 	if err := roundTrip(session, "echo-1", "after revision 2"); err != nil {
 		return err
@@ -469,6 +585,27 @@ func expectClosed(session *yamux.Session, targetID string) error {
 	return nil
 }
 
+// readConfigAck waits for the acknowledgement of revision while ignoring
+// optional metrics messages that may be interleaved on the control stream.
+func readConfigAck(stream *yamux.Stream, decoder *json.Decoder, revision uint64) error {
+	for {
+		var message struct {
+			Type     string `json:"type"`
+			Revision uint64 `json:"revision"`
+		}
+		if err := decodeWithDeadline(stream, decoder, &message, 5*time.Second); err != nil {
+			return err
+		}
+		if message.Type == protocol.TypeMetrics {
+			continue
+		}
+		if message.Type != protocol.TypeConfigAck || message.Revision != revision {
+			return fmt.Errorf("unexpected control message: %+v", message)
+		}
+		return nil
+	}
+}
+
 func decodeWithDeadline(stream *yamux.Stream, decoder *json.Decoder, value any, timeout time.Duration) error {
 	if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return err
@@ -481,6 +618,14 @@ func testYamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	return cfg
+}
+
+type staticMetricsSource struct {
+	summary protocol.Metrics
+}
+
+func (s staticMetricsSource) Collect() protocol.Metrics {
+	return s.summary
 }
 
 type lockedBuffer struct {

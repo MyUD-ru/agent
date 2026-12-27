@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/MyUD-ru/agent/internal/endpoint"
+	"github.com/MyUD-ru/agent/internal/metrics"
 	"github.com/MyUD-ru/agent/internal/protocol"
 	"github.com/MyUD-ru/agent/internal/tunnel"
 	"github.com/coder/websocket"
@@ -35,6 +36,7 @@ const (
 	defaultMinReconnect      = time.Second
 	defaultMaxReconnect      = 5 * time.Minute
 	defaultStableAfter       = 30 * time.Second
+	defaultMetricsInterval   = 30 * time.Second
 	maxControlBytes          = 1 << 20
 	maxWebSocketMessageBytes = 1 << 20
 	controlTimeout           = 15 * time.Second
@@ -46,6 +48,12 @@ const (
 // keep reconnecting with the same credentials.
 var ErrUnauthorized = errors.New("agent credentials were rejected")
 
+// MetricsSource produces a host load summary. Collect may return a message
+// without values when no metric is available; such reports are not sent.
+type MetricsSource interface {
+	Collect() protocol.Metrics
+}
+
 // Config describes one agent runtime.
 type Config struct {
 	WSURL      string
@@ -55,6 +63,8 @@ type Config struct {
 	HTTPClient *http.Client
 
 	OnConnectionChange func(connected bool)
+	MetricsSource      MetricsSource
+	MetricsInterval    time.Duration
 
 	MinReconnect time.Duration
 	MaxReconnect time.Duration
@@ -72,6 +82,8 @@ type Agent struct {
 	minReconnect       time.Duration
 	maxReconnect       time.Duration
 	stableAfter        time.Duration
+	metricsInterval    time.Duration
+	metricsSource      MetricsSource
 	onConnectionChange func(bool)
 }
 
@@ -94,6 +106,12 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if cfg.StableAfter <= 0 {
 		cfg.StableAfter = defaultStableAfter
+	}
+	if cfg.MetricsInterval <= 0 {
+		cfg.MetricsInterval = defaultMetricsInterval
+	}
+	if cfg.MetricsSource == nil {
+		cfg.MetricsSource = metrics.NewCollector()
 	}
 	if cfg.Version == "" {
 		cfg.Version = "dev"
@@ -124,6 +142,8 @@ func New(cfg Config) (*Agent, error) {
 		minReconnect:       cfg.MinReconnect,
 		maxReconnect:       cfg.MaxReconnect,
 		stableAfter:        cfg.StableAfter,
+		metricsInterval:    cfg.MetricsInterval,
+		metricsSource:      cfg.MetricsSource,
 		onConnectionChange: cfg.OnConnectionChange,
 	}, nil
 }
@@ -132,6 +152,9 @@ func New(cfg Config) (*Agent, error) {
 // It returns context.Canceled when ctx is canceled and ErrUnauthorized when
 // the token is rejected; the caller should stop and require a new login.
 func (a *Agent) Run(ctx context.Context) error {
+	// Establish the CPU baseline before the first connection so the first
+	// report can already include processor usage.
+	_ = a.metricsSource.Collect()
 	delay := a.minReconnect
 	a.reportConnection(false)
 	for ctx.Err() == nil {
@@ -229,7 +252,8 @@ func (a *Agent) runOnce(parentCtx context.Context) (readyFor, retryAfter time.Du
 		return 0, 0, fmt.Errorf("accept control stream: %w", err)
 	}
 	_ = control.SetReadDeadline(time.Now().Add(controlTimeout))
-	if err := writeControl(control, protocol.Hello{
+	writer := &controlWriter{conn: control}
+	if err := writer.send(protocol.Hello{
 		Type:     protocol.TypeHello,
 		Protocol: protocol.Version,
 		Version:  a.version,
@@ -241,15 +265,25 @@ func (a *Agent) runOnce(parentCtx context.Context) (readyFor, retryAfter time.Du
 
 	registry := tunnel.NewRegistry()
 	handler := tunnel.NewHandler(registry, a.logger)
+	ready := make(chan struct{})
+	var readyOnce sync.Once
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		err := a.readControl(ctx, control, registry, func() {
+		err := a.readControl(ctx, control, writer, registry, func() {
 			readyAt = time.Now()
 			a.logger.Info("Подключение к MyUD установлено")
 			a.reportConnection(true)
+			readyOnce.Do(func() { close(ready) })
 		})
 		cancel(fmt.Errorf("control stream: %w", err))
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := a.sendMetrics(ctx, writer, ready); err != nil && ctx.Err() == nil {
+			cancel(fmt.Errorf("send metrics: %w", err))
+		}
 	}()
 
 	active := make(chan struct{}, maxDataStreams)
@@ -280,7 +314,7 @@ func (a *Agent) runOnce(parentCtx context.Context) (readyFor, retryAfter time.Du
 	}
 }
 
-func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunnel.Registry, onReady func()) error {
+func (a *Agent) readControl(ctx context.Context, stream net.Conn, writer *controlWriter, registry *tunnel.Registry, onReady func()) error {
 	scanner := bufio.NewScanner(stream)
 	scanner.Buffer(make([]byte, 0, 4<<10), maxControlBytes)
 	messageRate := rate.NewLimiter(4, 8)
@@ -316,7 +350,7 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 			continue
 		}
 		a.logger.Info("Список сервисов обновлён", "revision", cfg.Revision, "targets", registry.Len())
-		if err := writeControl(stream, protocol.ConfigAck{
+		if err := writer.send(protocol.ConfigAck{
 			Type:     protocol.TypeConfigAck,
 			Revision: cfg.Revision,
 		}); err != nil {
@@ -337,6 +371,45 @@ func (a *Agent) readControl(ctx context.Context, stream net.Conn, registry *tunn
 func writeControl(stream net.Conn, message any) error {
 	_ = stream.SetWriteDeadline(time.Now().Add(controlTimeout))
 	return json.NewEncoder(stream).Encode(message)
+}
+
+// controlWriter serializes control messages from the control reader (config
+// acknowledgements) and the periodic metrics reporter.
+type controlWriter struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (w *controlWriter) send(message any) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return writeControl(w.conn, message)
+}
+
+// sendMetrics reports host load until the session ends. A report with no
+// available values is skipped silently.
+func (a *Agent) sendMetrics(ctx context.Context, writer *controlWriter, ready <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ready:
+	}
+	ticker := time.NewTicker(a.metricsInterval)
+	defer ticker.Stop()
+	for {
+		summary := a.metricsSource.Collect()
+		if summary.HasValues() {
+			summary.Type = protocol.TypeMetrics
+			if err := writer.send(summary); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // Close the underlying socket before yamux waits for its transport loops.
