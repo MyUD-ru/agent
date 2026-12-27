@@ -1,0 +1,21 @@
+[Unit]
+Description=MyUD Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/myud run
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+StateDirectory=myud
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

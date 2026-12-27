@@ -1,0 +1,7 @@
+/bin/
+*.exe
+*.test
+agent.json
+.agent-*.tmp
+.env
+.env.*
