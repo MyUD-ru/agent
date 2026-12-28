@@ -38,14 +38,11 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if flags.NArg() != 0 {
 		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "uninstall")
 	}
-	if runtime.GOOS != "linux" {
-		errOut.failureBlock("Команда удаления доступна в Linux", nil, false,
-			"В Windows сначала отвяжите машину в MyUD и выберите «Выйти» в меню значка.",
-			"Затем удалите распакованные файлы агента.",
-		)
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		errOut.failureBlock("Удаление доступно на Linux и Windows", nil, false)
 		return exitError
 	}
-	if !isRoot() {
+	if runtime.GOOS == "linux" && !isRoot() {
 		errOut.failureBlock("Для удаления нужны права администратора", nil, false,
 			"Запустите команду так:",
 			"  "+errOut.command("sudo myud uninstall"),
@@ -66,6 +63,14 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if err != nil {
 		errOut.failureBlock("Не удалось определить файл привязки", err, verbose)
 		return exitError
+	}
+	if runtime.GOOS == "windows" {
+		unlock, err := prepareWindowsUninstall(configPath)
+		if err != nil {
+			errOut.failureBlock(err.Error(), nil, verbose)
+			return exitError
+		}
+		defer unlock()
 	}
 	linkNote := ""
 	st, err := state.Load(configPath)
@@ -101,10 +106,14 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			return exitError
 		}
 		if linked {
+			retry := "sudo myud uninstall"
+			if runtime.GOOS == "windows" {
+				retry = ".\\myud.exe uninstall"
+			}
 			errOut.failureBlock("Агент ещё привязан к MyUD", nil, false,
 				"Сначала отвяжите его в разделе «Агенты» на myud.ru.",
 				"После отвязки запустите удаление снова:",
-				"  "+errOut.command("sudo myud uninstall"),
+				"  "+errOut.command(retry),
 			)
 			return exitError
 		}
@@ -114,11 +123,16 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	out.title("Удаление MyUD Agent")
 	fmt.Fprintln(out.w)
 	fmt.Fprintln(out.w, "  Будут удалены:")
-	fmt.Fprintln(out.w, "    • служба myud.service и её автозапуск")
-	fmt.Fprintln(out.w, "    • таймер и служба автообновления")
-	fmt.Fprintln(out.w, "    • программа /usr/bin/myud")
-	fmt.Fprintln(out.w, "    • файл привязки и все настройки в /var/lib/myud")
-	fmt.Fprintln(out.w, "    • unit-файлы в /etc/systemd/system")
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(out.w, "    • myud.exe, myud-tray.exe и их резервные копии")
+		fmt.Fprintln(out.w, "    • данные привязки в папке MyUD текущего пользователя")
+	} else {
+		fmt.Fprintln(out.w, "    • служба myud.service и её автозапуск")
+		fmt.Fprintln(out.w, "    • таймер и служба автообновления")
+		fmt.Fprintln(out.w, "    • программа /usr/bin/myud")
+		fmt.Fprintln(out.w, "    • файл привязки и все настройки в /var/lib/myud")
+		fmt.Fprintln(out.w, "    • unit-файлы в /etc/systemd/system")
+	}
 	fmt.Fprintln(out.w)
 	fmt.Fprintln(out.w, "  Агент перестанет работать. Все локальные настройки, привязка и")
 	fmt.Fprintln(out.w, "  реквизиты будут потеряны; восстановить их не получится.")
@@ -136,7 +150,7 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 
 	out.warningBlock("Последнее предупреждение",
-		"Служба, таймер, программа, файл привязки и все настройки будут удалены безвозвратно.",
+		"Программа, файл привязки и настройки будут удалены безвозвратно.",
 		"Восстановить их будет нельзя.",
 	)
 	if !askConfirmation(scanner, out, "Введите «удалить всё» (без кавычек) и нажмите Enter: ", "удалить всё") {
@@ -147,6 +161,14 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	fmt.Fprintln(out.w, "\nУдаляем MyUD Agent…")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if runtime.GOOS == "windows" {
+		if err := removeWindowsInstallation(configPath); err != nil {
+			errOut.failureBlock("Не удалось полностью удалить MyUD Agent", err, verbose)
+			return exitError
+		}
+		out.successBlock("MyUD Agent удалён", "Файл команды будет удалён после завершения этого процесса.")
+		return exitOK
+	}
 	if err := uninstall.Remove(ctx, uninstall.Options{}); err != nil {
 		errOut.failureBlock("Не удалось полностью удалить MyUD Agent", err, verbose,
 			"Проверьте оставшиеся службы и файлы и повторите попытку.",

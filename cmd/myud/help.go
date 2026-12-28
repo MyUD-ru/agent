@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"runtime"
 )
 
 func usage(w io.Writer) {
@@ -92,6 +93,11 @@ func updateUsage(w io.Writer) {
 		{label: "--help", description: "показать эту справку"},
 	})
 	fmt.Fprintln(w)
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(w, "  Автообновление работает, пока открыт трей. Для ручной установки")
+		fmt.Fprintln(w, "  выберите «Проверить обновления» или выйдите из трея и выполните .\\myud.exe update.")
+		return
+	}
 	fmt.Fprintln(w, "  Для установки обновления нужны права администратора:")
 	fmt.Fprintf(w, "      %s\n", p.command("sudo myud update"))
 	fmt.Fprintln(w)
@@ -108,8 +114,7 @@ func uninstallUsage(w io.Writer) {
 		{label: "--help", description: "показать эту справку"},
 	})
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  Команда полностью удаляет службу, таймер, программу, файл привязки")
-	fmt.Fprintln(w, "  и все локальные настройки MyUD Agent.")
+	fmt.Fprintln(w, "  Команда удаляет программу, привязку и настройки MyUD Agent.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  Сначала отвяжите агента в разделе «Агенты» на myud.ru. Если локальная")
 	fmt.Fprintln(w, "  привязка ещё существует, команда проверит её на сервере и не позволит")
@@ -117,6 +122,10 @@ func uninstallUsage(w io.Writer) {
 	fmt.Fprintln(w, "  Затем потребуется два подтверждения разными фразами в интерактивном")
 	fmt.Fprintln(w, "  терминале; конвейер и перенаправленный ввод не подходят.")
 	fmt.Fprintln(w)
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(w, "  Выйдите из трея и выполните в PowerShell: .\\myud.exe uninstall")
+		return
+	}
 	fmt.Fprintln(w, "  Для удаления нужны права администратора:")
 	fmt.Fprintf(w, "      %s\n", p.command("sudo myud uninstall"))
 }

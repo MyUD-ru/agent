@@ -23,6 +23,7 @@ const maxCPUInterval = 60 * time.Second
 type Collector struct {
 	procRoot string
 	disk     func() (total, free uint64, ok bool)
+	native   func() (protocol.Metrics, cpuTimes, bool)
 
 	mu       sync.Mutex
 	prevCPU  cpuTimes
@@ -30,11 +31,9 @@ type Collector struct {
 	prevAt   time.Time
 }
 
-// NewCollector returns the default collector for the current platform. On
-// Linux it reads /proc and the root filesystem; on other systems Collect
-// returns no values until a platform collector is added.
+// NewCollector returns the default collector for the current platform.
 func NewCollector() *Collector {
-	return newCollector("/proc", rootDiskUsage)
+	return platformCollector()
 }
 
 func newCollector(procRoot string, disk func() (total, free uint64, ok bool)) *Collector {
@@ -53,17 +52,17 @@ func (c *Collector) Collect() protocol.Metrics {
 
 	var summary protocol.Metrics
 
+	if c.native != nil {
+		summary, current, ok := c.native()
+		if ok {
+			summary.CPUPercent = c.sampleCPU(current)
+		}
+		return includeCPUCores(summary)
+	}
+
 	if data, err := os.ReadFile(filepath.Join(c.procRoot, "stat")); err == nil {
 		if current, ok := parseCPUStat(data); ok {
-			now := time.Now()
-			if c.havePrev && now.Sub(c.prevAt) <= maxCPUInterval {
-				if percent, ok := cpuPercent(c.prevCPU, current); ok {
-					summary.CPUPercent = &percent
-				}
-			}
-			c.prevCPU = current
-			c.havePrev = true
-			c.prevAt = now
+			summary.CPUPercent = c.sampleCPU(current)
 		}
 	}
 
@@ -107,6 +106,22 @@ func (c *Collector) Collect() protocol.Metrics {
 		}
 	}
 
+	return includeCPUCores(summary)
+}
+
+func (c *Collector) sampleCPU(current cpuTimes) *float64 {
+	now := time.Now()
+	var result *float64
+	if c.havePrev && now.Sub(c.prevAt) <= maxCPUInterval {
+		if percent, ok := cpuPercent(c.prevCPU, current); ok {
+			result = &percent
+		}
+	}
+	c.prevCPU, c.havePrev, c.prevAt = current, true, now
+	return result
+}
+
+func includeCPUCores(summary protocol.Metrics) protocol.Metrics {
 	if summary.HasValues() {
 		if cores := runtime.NumCPU(); cores > 0 {
 			summary.CPUCores = &cores

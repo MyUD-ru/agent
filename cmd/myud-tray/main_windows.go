@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/MyUD-ru/agent/internal/buildinfo"
 	"github.com/MyUD-ru/agent/internal/pairing"
 	"github.com/MyUD-ru/agent/internal/state"
+	"github.com/MyUD-ru/agent/internal/update"
 	"golang.org/x/sys/windows"
 )
 
@@ -25,13 +28,18 @@ func main() {
 	if strings.TrimSpace(name) == "" {
 		name = "MyUD Windows"
 	}
-	mutex, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(`Local\MyUD.Agent.Tray`))
-	if mutex != 0 {
-		defer windows.CloseHandle(mutex)
-	}
+	unlock, err := update.LockDesktop()
 	if err != nil {
 		return
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		unlock()
+		return
+	}
+	update.ClearWindowsBackups(filepath.Dir(executable))
+	restart := make(chan bool, 1)
+	start := len(os.Args) < 2 || os.Args[1] != "--stopped"
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -42,16 +50,30 @@ func main() {
 			start:  systray.AddMenuItem("Запустить", "Подключить агент к MyUD"),
 			stop:   systray.AddMenuItem("Остановить", "Остановить подключение к MyUD"),
 			link:   systray.AddMenuItem("Привязать к MyUD…", "Подтвердить привязку в браузере"),
+			check:  systray.AddMenuItem("Проверить обновления", "Установить новую версию агента"),
 		}
 		systray.AddSeparator()
 		menu.quit = systray.AddMenuItem("Выйти", "Остановить агент и убрать значок")
 		menu.status.Disable()
-		go menu.run(ctx, name)
+		go menu.run(ctx, name, filepath.Dir(executable), start, restart)
 	}, cancel)
+	unlock()
+	select {
+	case running := <-restart:
+		var args []string
+		if !running {
+			args = []string{"--stopped"}
+		}
+		command := exec.Command(executable, args...)
+		if command.Start() == nil {
+			_ = command.Process.Release()
+		}
+	default:
+	}
 }
 
 type trayMenu struct {
-	status, start, stop, link, quit *systray.MenuItem
+	status, start, stop, link, check, quit *systray.MenuItem
 }
 
 func (m trayMenu) show(message string, busy bool) {
@@ -68,15 +90,41 @@ func (m trayMenu) show(message string, busy bool) {
 	}
 }
 
-func (m trayMenu) run(ctx context.Context, name string) {
+func (m trayMenu) run(ctx context.Context, name, directory string, running bool, restart chan<- bool) {
 	path, pathErr := state.DefaultPath()
+	updateCtx, cancelUpdate := context.WithCancel(ctx)
+	defer cancelUpdate()
+	firstCheck := time.NewTimer(10 * time.Second)
+	defer firstCheck.Stop()
+	dailyCheck := time.NewTicker(24 * time.Hour)
+	defer dailyCheck.Stop()
 	var (
 		cancel     context.CancelFunc
 		result     <-chan error
 		connection <-chan bool
 		pairCode   <-chan string
 		pairingJob bool
+		updateDone <-chan desktopUpdate
 	)
+	checkUpdate := func() {
+		if updateDone != nil || pairingJob {
+			return
+		}
+		m.check.SetTitle("Проверяем обновления…")
+		m.check.Disable()
+		done := make(chan desktopUpdate, 1)
+		updateDone = done
+		go func() {
+			if buildinfo.Version == "dev" {
+				done <- desktopUpdate{err: errors.New("локальная сборка")}
+				return
+			}
+			checkCtx, stop := context.WithTimeout(updateCtx, 4*time.Minute)
+			defer stop()
+			result, err := update.New(buildinfo.Version).UpdateWindows(checkCtx, directory)
+			done <- desktopUpdate{updated: result.Updated, err: err}
+		}()
+	}
 	startAgent := func() {
 		if pathErr != nil {
 			m.show("Не удалось открыть папку настроек", false)
@@ -114,17 +162,22 @@ func (m trayMenu) run(ctx context.Context, name string) {
 		result = runAsync(jobCtx, runner.Run)
 	}
 
-	startAgent()
+	if running {
+		startAgent()
+	} else {
+		m.show("Остановлен", false)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-m.start.ClickedCh:
 			if result == nil {
+				running = true
 				startAgent()
 			}
 		case <-m.link.ClickedCh:
-			if result == nil && pathErr == nil {
+			if result == nil && pathErr == nil && updateDone == nil {
 				jobCtx, stop := context.WithCancel(ctx)
 				codes := make(chan string, 1)
 				cancel, pairingJob = stop, true
@@ -138,6 +191,7 @@ func (m trayMenu) run(ctx context.Context, name string) {
 			m.show("Подтвердите привязку. Код: "+code, true)
 		case <-m.stop.ClickedCh:
 			if result != nil {
+				running = false
 				cancel()
 				m.show("Останавливаем…", true)
 			}
@@ -154,8 +208,10 @@ func (m trayMenu) run(ctx context.Context, name string) {
 			pairingJob = false
 			switch {
 			case err == nil && wasPairing:
+				running = true
 				startAgent()
 			case errors.Is(err, agent.ErrUnauthorized):
+				running = false
 				m.show("Привяжите машину заново", false)
 			case err != nil && !errors.Is(err, context.Canceled) && wasPairing:
 				m.show("Не удалось привязать машину", false)
@@ -164,7 +220,34 @@ func (m trayMenu) run(ctx context.Context, name string) {
 			default:
 				m.show("Остановлен", false)
 			}
+		case <-firstCheck.C:
+			checkUpdate()
+		case <-dailyCheck.C:
+			checkUpdate()
+		case <-m.check.ClickedCh:
+			checkUpdate()
+		case resultUpdate := <-updateDone:
+			updateDone = nil
+			m.check.Enable()
+			switch {
+			case resultUpdate.updated:
+				if result != nil {
+					cancel()
+					<-result
+				}
+				restart <- running
+				systray.Quit()
+				return
+			case resultUpdate.err != nil:
+				m.check.SetTitle("Повторить проверку обновлений")
+			default:
+				m.check.SetTitle("Обновлений нет · проверить снова")
+			}
 		case <-m.quit.ClickedCh:
+			cancelUpdate()
+			if updateDone != nil {
+				<-updateDone
+			}
 			if result != nil {
 				cancel()
 				<-result
@@ -173,6 +256,11 @@ func (m trayMenu) run(ctx context.Context, name string) {
 			return
 		}
 	}
+}
+
+type desktopUpdate struct {
+	updated bool
+	err     error
 }
 
 func runAsync(ctx context.Context, action func(context.Context) error) <-chan error {

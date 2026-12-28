@@ -40,11 +40,8 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 	if flags.NArg() != 0 {
 		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "update")
 	}
-	if runtime.GOOS != "linux" {
-		errOut.failureBlock("В Windows агент обновляется вручную", nil, false,
-			"Выберите «Выйти» в меню значка агента, скачайте свежий архив с GitHub",
-			"и запустите myud-tray.exe из новой папки.",
-		)
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		errOut.failureBlock("Обновление доступно на Linux и Windows", nil, false)
 		return exitError
 	}
 	if buildinfo.Version == "dev" {
@@ -53,7 +50,7 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		)
 		return exitError
 	}
-	if !check && !isRoot() {
+	if runtime.GOOS == "linux" && !check && !isRoot() {
 		errOut.failureBlock("Для обновления нужны права администратора", nil, false,
 			"Запустите команду так:",
 			"  "+errOut.command("sudo myud update"),
@@ -80,7 +77,11 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(out.w, "  Установлена версия %s, доступна %s.\n\n", result.CurrentVersion, result.LatestVersion)
 			if !quiet {
 				fmt.Fprintln(out.w, "  Установите обновление командой:")
-				fmt.Fprintln(out.w, "    "+out.command("sudo myud update"))
+				if runtime.GOOS == "windows" {
+					fmt.Fprintln(out.w, "    Выберите «Проверить обновления» в трее или выполните .\\myud.exe update после выхода из трея.")
+				} else {
+					fmt.Fprintln(out.w, "    "+out.command("sudo myud update"))
+				}
 			}
 		} else if !quiet {
 			out.successBlock("Обновлений нет", "Установлена последняя версия MyUD Agent: "+result.CurrentVersion)
@@ -88,12 +89,22 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 
-	result, err := updater.Update(ctx)
+	var result update.Result
+	var err error
+	if runtime.GOOS == "windows" {
+		result, err = updateWindows(ctx, updater)
+	} else {
+		result, err = updater.Update(ctx)
+	}
 	if err != nil {
 		reportUpdateFailure(errOut, "Не удалось обновить MyUD Agent", err, verbose)
 		return exitError
 	}
 	if result.Updated {
+		if runtime.GOOS == "windows" {
+			out.successBlock("MyUD Agent обновлён", "Новая версия: "+out.bold(result.LatestVersion), "Откройте myud-tray.exe.")
+			return exitOK
+		}
 		out.successBlock("MyUD Agent обновлён",
 			"Новая версия: "+out.bold(result.LatestVersion),
 			"Служба перезапущена. Проверка обновлений теперь работает автоматически.",

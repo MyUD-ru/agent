@@ -138,24 +138,8 @@ func (u *Updater) apply(ctx context.Context, latest string) error {
 	}
 
 	bundleName := "myud-linux-" + architecture + ".tar.gz"
-	bundleURL, err := u.assetURL(latest, bundleName)
+	bundle, err := u.downloadVerifiedBundle(ctx, latest, bundleName)
 	if err != nil {
-		return err
-	}
-	checksumURL, err := u.assetURL(latest, bundleName+".sha256")
-	if err != nil {
-		return err
-	}
-
-	bundle, err := u.download(ctx, bundleURL, maxBundleBytes)
-	if err != nil {
-		return fmt.Errorf("скачать архив обновления: %w", err)
-	}
-	checksum, err := u.download(ctx, checksumURL, maxChecksumBytes)
-	if err != nil {
-		return fmt.Errorf("скачать контрольную сумму: %w", err)
-	}
-	if err := verifyChecksum(bundle, checksum, bundleName); err != nil {
 		return err
 	}
 
@@ -183,6 +167,30 @@ func (u *Updater) apply(ctx context.Context, latest string) error {
 		}
 	}
 	return nil
+}
+
+func (u *Updater) downloadVerifiedBundle(ctx context.Context, latest, bundleName string) ([]byte, error) {
+	bundleURL, err := u.assetURL(latest, bundleName)
+	if err != nil {
+		return nil, err
+	}
+	checksumURL, err := u.assetURL(latest, bundleName+".sha256")
+	if err != nil {
+		return nil, err
+	}
+
+	bundle, err := u.download(ctx, bundleURL, maxBundleBytes)
+	if err != nil {
+		return nil, fmt.Errorf("скачать архив обновления: %w", err)
+	}
+	checksum, err := u.download(ctx, checksumURL, maxChecksumBytes)
+	if err != nil {
+		return nil, fmt.Errorf("скачать контрольную сумму: %w", err)
+	}
+	if err := verifyChecksum(bundle, checksum, bundleName); err != nil {
+		return nil, err
+	}
+	return bundle, nil
 }
 
 func (u *Updater) latestTag(ctx context.Context) (string, error) {
