@@ -16,7 +16,7 @@ import (
 // maxCPUInterval bounds the gap between two CPU samples. After a longer gap
 // (for example, a disconnected session) the next sample only re-establishes
 // the baseline instead of reporting an average over the whole gap.
-const maxCPUInterval = 60 * time.Second
+const maxCPUInterval = 90 * time.Second
 
 // Collector owns the previous CPU counters needed to compute usage between
 // two calls. It is safe for concurrent use.

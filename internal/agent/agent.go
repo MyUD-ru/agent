@@ -36,7 +36,7 @@ const (
 	defaultMinReconnect      = time.Second
 	defaultMaxReconnect      = 5 * time.Minute
 	defaultStableAfter       = 30 * time.Second
-	defaultMetricsInterval   = 30 * time.Second
+	defaultMetricsInterval   = time.Minute
 	maxControlBytes          = 1 << 20
 	maxWebSocketMessageBytes = 1 << 20
 	controlTimeout           = 15 * time.Second

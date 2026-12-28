@@ -5,7 +5,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
+
+func TestCPUSampleAllowsMinuteIntervalWithSchedulingDelay(t *testing.T) {
+	collector := &Collector{}
+	collector.sampleCPU(cpuTimes{total: 100, idle: 20})
+	collector.prevAt = time.Now().Add(-61 * time.Second)
+	if percent := collector.sampleCPU(cpuTimes{total: 200, idle: 70}); percent == nil || *percent != 50 {
+		t.Fatal("CPU usage was discarded for a slightly delayed minute sample")
+	}
+
+	collector.prevAt = time.Now().Add(-2 * time.Minute)
+	if percent := collector.sampleCPU(cpuTimes{total: 300, idle: 120}); percent != nil {
+		t.Fatal("CPU usage should be recalculated from a fresh baseline after a long gap")
+	}
+}
 
 func TestParseCPUStat(t *testing.T) {
 	t.Parallel()
