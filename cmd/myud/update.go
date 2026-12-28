@@ -41,8 +41,9 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "update")
 	}
 	if runtime.GOOS != "linux" {
-		errOut.failureBlock("Автоматическое обновление поддерживается только в Ubuntu", nil, false,
-			"Установите агент на Ubuntu или обновите его установщиком.",
+		errOut.failureBlock("В Windows агент обновляется вручную", nil, false,
+			"Выберите «Выйти» в меню значка агента, скачайте свежий архив с GitHub",
+			"и запустите myud-tray.exe из новой папки.",
 		)
 		return exitError
 	}

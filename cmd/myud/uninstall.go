@@ -39,8 +39,9 @@ func runUninstall(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return commandUsageFailure(errOut, "Команда не принимает лишних аргументов", "uninstall")
 	}
 	if runtime.GOOS != "linux" {
-		errOut.failureBlock("Удаление поддерживается только в Ubuntu", nil, false,
-			"Удалите агент средствами вашей системы.",
+		errOut.failureBlock("Команда удаления доступна в Linux", nil, false,
+			"В Windows сначала отвяжите машину в MyUD и выберите «Выйти» в меню значка.",
+			"Затем удалите распакованные файлы агента.",
 		)
 		return exitError
 	}

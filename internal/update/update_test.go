@@ -21,6 +21,7 @@ import (
 
 type releaseFixture struct {
 	tag       string
+	asset     string
 	bundle    []byte
 	checksum  string
 	requested []string
@@ -28,14 +29,18 @@ type releaseFixture struct {
 
 func newReleaseServer(t *testing.T, fixture *releaseFixture) *httptest.Server {
 	t.Helper()
+	asset := fixture.asset
+	if asset == "" {
+		asset = "myud-linux-amd64.tar.gz"
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		fixture.requested = append(fixture.requested, request.URL.Path)
 		switch request.URL.Path {
 		case "/releases/latest":
 			http.Redirect(writer, request, "/releases/tag/"+fixture.tag, http.StatusFound)
-		case "/releases/download/" + fixture.tag + "/myud-linux-amd64.tar.gz":
+		case "/releases/download/" + fixture.tag + "/" + asset:
 			_, _ = writer.Write(fixture.bundle)
-		case "/releases/download/" + fixture.tag + "/myud-linux-amd64.tar.gz.sha256":
+		case "/releases/download/" + fixture.tag + "/" + asset + ".sha256":
 			_, _ = writer.Write([]byte(fixture.checksum))
 		default:
 			http.NotFound(writer, request)
@@ -43,6 +48,23 @@ func newReleaseServer(t *testing.T, fixture *releaseFixture) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestUpdateUsesARMv6ArchiveFor32BitARM(t *testing.T) {
+	t.Parallel()
+	release := fixture(t, "v0.6.0", map[string]string{
+		"myud": "new arm binary", "myud.service": "agent unit",
+		"myud-update.service": "update unit", "myud-update.timer": "update timer",
+	})
+	release.asset = "myud-linux-armv6.tar.gz"
+	release.checksum = strings.Replace(release.checksum, "myud-linux-amd64.tar.gz", release.asset, 1)
+	updater := newTestUpdater(t, newReleaseServer(t, release), "v0.5.0")
+	updater.Arch = "arm"
+
+	result, err := updater.Update(context.Background())
+	if err != nil || !result.Updated {
+		t.Fatalf("Update = %+v, %v", result, err)
+	}
 }
 
 func newTestUpdater(t *testing.T, server *httptest.Server, current string) *Updater {

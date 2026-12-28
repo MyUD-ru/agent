@@ -1,4 +1,4 @@
-name: Release Linux agent
+name: Release MyUD Agent
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./...
-      - name: Build Linux archives
+      - name: Build Linux and Windows archives
         env:
           VERSION: ${{ github.ref_name }}
         run: bash packaging/build-release.sh "$VERSION" dist
@@ -27,4 +27,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.ref_name }}
-        run: gh release create "$VERSION" --verify-tag --latest --generate-notes dist/*.tar.gz dist/*.sha256
+        run: gh release create "$VERSION" --verify-tag --latest --generate-notes dist/*.tar.gz dist/*.zip dist/*.sha256

@@ -34,7 +34,7 @@ type State struct {
 }
 
 // DefaultPath returns the state path. MYUD_CONFIG overrides it. Linux uses a
-// system path for the service, Windows uses ProgramData.
+// system path for the service, Windows uses the current user's local profile.
 func DefaultPath() (string, error) {
 	if p := strings.TrimSpace(os.Getenv("MYUD_CONFIG")); p != "" {
 		return p, nil
@@ -43,11 +43,11 @@ func DefaultPath() (string, error) {
 	case "linux":
 		return "/var/lib/myud/agent.json", nil
 	case "windows":
-		programData := os.Getenv("ProgramData")
-		if programData == "" {
-			return "", fmt.Errorf("ProgramData is not set; pass --config")
+		localAppData := os.Getenv("LOCALAPPDATA")
+		if localAppData == "" {
+			return "", fmt.Errorf("LOCALAPPDATA is not set; pass --config")
 		}
-		return filepath.Join(programData, "myud", "agent.json"), nil
+		return filepath.Join(localAppData, "myud", "agent.json"), nil
 	default:
 		dir, err := os.UserConfigDir()
 		if err != nil {

@@ -128,11 +128,16 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 }
 
 func (u *Updater) apply(ctx context.Context, latest string) error {
-	if u.Arch != "amd64" && u.Arch != "arm64" {
+	architecture := u.Arch
+	switch architecture {
+	case "amd64", "arm64":
+	case "arm":
+		architecture = "armv6"
+	default:
 		return fmt.Errorf("неподдерживаемая архитектура %q", u.Arch)
 	}
 
-	bundleName := "myud-linux-" + u.Arch + ".tar.gz"
+	bundleName := "myud-linux-" + architecture + ".tar.gz"
 	bundleURL, err := u.assetURL(latest, bundleName)
 	if err != nil {
 		return err

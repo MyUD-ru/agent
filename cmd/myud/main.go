@@ -154,12 +154,14 @@ func runLogin(args []string, stdout, stderr io.Writer) int {
 		)
 		return exitError
 	}
-	out.successBlock("Машина привязана к MyUD",
-		"Название машины: "+out.bold(name),
-		"",
-		"Обычно агент запускается автоматически как служба.",
-		"Запустить вручную: "+out.command("sudo myud run"),
-	)
+	instructions := []string{"Название машины: " + out.bold(name), ""}
+	if runtime.GOOS == "windows" {
+		instructions = append(instructions, "Откройте myud-tray.exe, чтобы запустить агент.")
+	} else {
+		instructions = append(instructions, "Обычно агент запускается автоматически как служба.",
+			"Запустить вручную: "+out.command("sudo myud run"))
+	}
+	out.successBlock("Машина привязана к MyUD", instructions...)
 	if verbose {
 		details := []string{
 			"Файл с данными: " + configPath,
